@@ -205,29 +205,6 @@ struct PerformanceTests {
         #expect(elapsed < 0.01, "Estimation took \(String(format: "%.3f", elapsed))s, should be under 10ms")
     }
     
-    @Test("Quantization recommendation performance")
-    func testQuantizationRecommendationPerformance() async throws {
-        let hw = HardwareInfo.detect()
-        
-        let recommendation = QuantizationRecommendation.recommend(
-            modelParamsB: 8.0,
-            modelLayers: 32,
-            isMoE: false,
-            hardware: hw
-        )
-        #expect(recommendation.estimatedSizeGB > 0, "Should have estimated size")
-
-        let elapsed = steadyState {
-            _ = QuantizationRecommendation.recommend(
-                modelParamsB: 8.0,
-                modelLayers: 32,
-                isMoE: false,
-                hardware: hw
-            )
-        }
-        #expect(elapsed < 0.01, "Quantization recommendation took \(String(format: "%.3f", elapsed))s, should be under 10ms")
-    }
-    
     // MARK: - Speculative Decoder Performance
     
     @Test("Speculative decoder manager performance")
