@@ -72,6 +72,8 @@ struct MTPDecoder: SpeculativeDecoder {
     
     func setEnabled(_ enabled: Bool, forModel path: String) {
         ServerSettings.setMTPEnabled(enabled, forModel: path)
+        // Ngram and MTP share the one --spec-type: turning MTP back on retires ngram.
+        if enabled { ServerSettings.setNgramEnabled(false, forModel: path) }
     }
     
     func draftPath(forModel path: String) -> String? {
@@ -119,13 +121,44 @@ struct DFlashDecoder: SpeculativeDecoder {
     }
 }
 
+// MARK: - Ngram Decoder
+
+/// Ngram prompt-lookup speculative decoder: drafts from the conversation's own
+/// repeated context. No draft model and no extra VRAM; opt-in per model because it
+/// only pays where the text repeats (code edits, quotes).
+struct NgramDecoder: SpeculativeDecoder {
+    let id = "ngram"
+    let displayName = "ngram"
+    let requiresDraft = false
+    let systemImage = "text.magnifyingglass"
+
+    var description: String {
+        "Ngram lookup: drafts from repeated context in the conversation, for faster generation without a draft model."
+    }
+
+    func isAvailable(forModel path: String) -> Bool { true }
+
+    func isEnabled(forModel path: String) -> Bool {
+        ServerSettings.ngramEnabled(forModel: path)
+    }
+
+    func setEnabled(_ enabled: Bool, forModel path: String) {
+        ServerSettings.setNgramEnabled(enabled, forModel: path)
+        // The engine takes one --spec-type and the launch arguments give MTP
+        // precedence: leaving both on would make this toggle silently do nothing.
+        if enabled { ServerSettings.setMTPEnabled(false, forModel: path) }
+    }
+
+    func draftPath(forModel path: String) -> String? { nil }
+}
+
 // MARK: - Speculative Decoder Manager
 
 /// Central manager for all speculative decoding methods.
 /// Provides a unified interface to query and configure decoders.
 struct SpeculativeDecoderManager {
     /// All available decoder types (cached instances).
-    static let allDecoders: [SpeculativeDecoder] = [MTPDecoder(), DFlashDecoder()]
+    static let allDecoders: [SpeculativeDecoder] = [MTPDecoder(), DFlashDecoder(), NgramDecoder()]
     
     /// Cached instances for quick access
     private static let mtpDecoder = MTPDecoder()

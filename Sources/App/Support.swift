@@ -81,6 +81,10 @@ enum SettingsKeys {
     static let dflashDisabled = "dflashDisabled"
     static let dflashModes = "dflashModes"
     static let mtpDisabledModels = "mtpDisabledModels"
+    /// Per-model opt-in for ngram prompt-lookup speculation. Opt-in because it only
+    /// pays where the conversation repeats itself (code edits, quotes), and MTP or
+    /// DFlash draft from a model and usually accept more.
+    static let ngramEnabledModels = "ngramEnabledModels"
     static let dflashWarningAcknowledged = "dflashWarningAcknowledged"
     static let port = "port"
     static let ngl = "ngl"
@@ -320,7 +324,7 @@ enum SettingsKeys {
         extraArgs, embeddings, agentToolsEnabled, toolsRuntime, jsSandboxEnabled, sympyEnabled, scientificEnabled, mathAgentEnabled, mathToolsAllowed, toolResultLimit,
         memoryToolsEnabled, chatMapToolEnabled, chatRoadRouteEnabled, mapStyle, mapFolder, toolsUnsupportedModels, mcpServers, uiMcpProxy,
         cacheTypeK, cacheTypeV, mlock, cacheRAM,
-        parallelSlots, separateKV, reasoningInline, serverDefaultReasoning, serverDefaultMaxTokens, specMTP, mtpDisabledModels, mtpHeadByModel, faAmd, prefetchExperts, ubatch,
+        parallelSlots, separateKV, reasoningInline, serverDefaultReasoning, serverDefaultMaxTokens, specMTP, mtpDisabledModels, mtpHeadByModel, ngramEnabledModels, faAmd, prefetchExperts, ubatch,
         dynamicMoeEnabled, dynamicMoeLeanRAM, routerMode, routerModelsMax,
         pagedAttention,
         persistCache, multiGPU, multiGPUCount, splitMode, splitGroupSize, mgpuEvents, mgpuPeer,

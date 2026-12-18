@@ -442,6 +442,10 @@ struct ServerSettings {
         } else if Self.mtpEnabled(forModel: modelPath), Self.modelHasMTP(at: modelPath) {
             args += ["--spec-type", "draft-mtp"] + Self.mtpSamplingArgs
             args += Self.mtpDraftWidthArgs(forModel: modelPath, gpuArchitecture: selectedGPUArchitecture)
+        } else if Self.ngramEnabled(forModel: modelPath) {
+            // Last in the chain: the engine takes one --spec-type, and a draft model
+            // usually accepts more than a lookup of the conversation's own repeats.
+            args += Self.ngramSpecArgs
         }
         args += Self.chatUIArgs
         args += extraArgTokens.cli
@@ -702,6 +706,8 @@ struct ServerSettings {
                 if let n = Self.mtpDraftWidth(forModel: path, gpuArchitecture: selectedGPUArchitecture) {
                     lines.append("spec-draft-n-max = \(n)")
                 }
+            } else if Self.ngramEnabled(forModel: path) {
+                lines.append("spec-type = ngram-simple")
             }
             let own = Self.routerPresetOptions(Self.extraArgs(forModel: path)).preset
             let ownKeys = Set(own.map(\.key))
@@ -1535,6 +1541,12 @@ struct ServerSettings {
     /// above zero more of the draft is accepted, and at zero it is the same as taking the argmax.
     nonisolated static let mtpSamplingArgs = ["--spec-draft-sampling", "probabilistic"]
 
+    /// Ngram prompt-lookup speculation: drafts come from the prompt's own repeated
+    /// context, so no draft model is loaded and no extra VRAM is held. The engine's
+    /// defaults (12-gram lookup) are the ones upstream measures with; extra arguments
+    /// still win because they are appended after these.
+    nonisolated static let ngramSpecArgs = ["--spec-type", "ngram-simple"]
+
     /// Every head file that describes this model, sorted by name.
     nonisolated static func mtpHeadCandidates(forModel modelPath: String) -> [String] {
         guard !modelPath.isEmpty, !GGUFFile.isDraft(modelPath) else { return [] }
@@ -1633,6 +1645,17 @@ struct ServerSettings {
         var disabled = Set(UserDefaults.standard.stringArray(forKey: SettingsKeys.mtpDisabledModels) ?? [])
         if enabled { disabled.remove(path) } else { disabled.insert(path) }
         UserDefaults.standard.set(Array(disabled), forKey: SettingsKeys.mtpDisabledModels)
+    }
+
+    /// True when the user opted this model into ngram prompt-lookup speculation.
+    nonisolated static func ngramEnabled(forModel path: String) -> Bool {
+        (UserDefaults.standard.stringArray(forKey: SettingsKeys.ngramEnabledModels) ?? []).contains(path)
+    }
+
+    nonisolated static func setNgramEnabled(_ enabled: Bool, forModel path: String) {
+        var enabledModels = Set(UserDefaults.standard.stringArray(forKey: SettingsKeys.ngramEnabledModels) ?? [])
+        if enabled { enabledModels.insert(path) } else { enabledModels.remove(path) }
+        UserDefaults.standard.set(Array(enabledModels), forKey: SettingsKeys.ngramEnabledModels)
     }
 
     /// True when the model's weights use a TurboQuant type (ggml_type 45/46). Read from

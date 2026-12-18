@@ -30,12 +30,21 @@ struct SpeculativeControl: View {
         } else if let decoder = preferredDecoder {
             switch layout {
             case .settings:
-                settingsSection(decoder: decoder)
+                // Ngram is a row of its own beside the draft-based decoder: it is
+                // available on every model and shares the one --spec-type with them.
+                Group {
+                    settingsSection(decoder: decoder)
+                    ngramSettingsRow
+                }
             case .detail:
                 detailRow(decoder: decoder)
             case .inline:
                 inlineRow(decoder: decoder)
             }
+        } else if layout == .settings {
+            // No draft-based decoder for this model: ngram is the only speculative
+            // option, so the settings still show its row.
+            ngramSettingsRow
         }
     }
     
@@ -96,6 +105,25 @@ struct SpeculativeControl: View {
                     "Auto uses DFlash when a compatible draft is installed and the memory planner leaves enough headroom. Forced ignores the safety reserve and warns if VRAM exceeds 95%."))
     }
     
+    // MARK: - Ngram row
+
+    private var ngramSettingsRow: some View {
+        LabeledContent(loc.t("Búsqueda ngram", "Ngram lookup")) {
+            Picker(loc.t("Búsqueda ngram", "Ngram lookup"), selection: Binding(
+                get: { ServerSettings.ngramEnabled(forModel: modelPath) },
+                set: { ngramDecoder.setEnabled($0, forModel: modelPath) }
+            )) {
+                Text(loc.t("Desactivado", "Disabled")).tag(false)
+                Text(loc.t("Activado", "Enabled")).tag(true)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+        }
+        .help(loc.t("Drafts desde el contexto repetido de la conversación (editar código, citar): más rápido sin borrador ni VRAM extra. MTP y DFlash tienen prioridad.",
+                    "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence."))
+    }
+
+    private let ngramDecoder = NgramDecoder()
+
     // MARK: - Detail Layout
     
     private func detailRow(decoder: SpeculativeDecoder) -> some View {
