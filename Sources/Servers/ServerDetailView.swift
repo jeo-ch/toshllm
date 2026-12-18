@@ -480,8 +480,43 @@ private struct ServerConfigurationWorkspace: View {
                     requestLimitMenu(settings)
                 }
             }
+            if showAdvanced, SlotAdvice.shows(parallelSlots: parallel(settings).wrappedValue) {
+                slotAdvice(settings)
+            }
         }
         .disabled(busy)
+    }
+
+    /// Strata's second-slot advice: with one slot a compaction summary or another
+    /// conversation evicts the cached one and the next turn reads the whole
+    /// history again. The cost sits next to the switch, the way Strata's setup
+    /// states it, instead of being applied silently.
+    @ViewBuilder
+    private func slotAdvice(_ settings: ServerSettings) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 11) {
+                Image(systemName: "square.stack.3d.up").frame(width: 19).foregroundStyle(.secondary)
+                Text(loc.t("Mantener la conversación en caché", "Keep the conversation cached"))
+                    .font(.system(size: 13, weight: .medium))
+                Spacer(minLength: 12)
+                Button(loc.t("Usar dos slots", "Use two slots")) {
+                    parallel(settings).wrappedValue = 2
+                }
+                .controlSize(.small)
+            }
+            Text(loc.t("Con un solo slot, un resumen de compactación u otra conversación sustituye la conversación en caché y el siguiente turno vuelve a leer todo el historial; un segundo slot conserva ambas.",
+                        "With a single slot, a compaction summary or another conversation replaces the cached one and the next turn reads the whole history again; a second slot keeps both."))
+                .font(.caption2).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 30)
+            if let cost = SlotAdvice.slotKVBytes(modelPath: settings.modelPath, contextTokens: settings.ctx) {
+                Text(loc.t("La conversación extra ocupa unos %@ de caché KV en este contexto.",
+                            "The extra conversation holds about %@ of KV cache at this context.",
+                            SlotAdvice.formattedBytes(cost)))
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .padding(.leading, 30)
+            }
+        }
     }
 
     private func engineCard(_ settings: ServerSettings) -> some View {
