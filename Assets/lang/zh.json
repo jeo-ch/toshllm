@@ -1325,7 +1325,6 @@
   "Real-server tests and optimization for MoE models.": "针对 MoE 模型的真实服务器测试与优化。",
   "Reasoning": "推理",
   "Reasoning as plain text (external clients)": "以纯文本输出推理过程（供外部客户端）",
-  "Reasoning can use up this whole limit and cut the answer.": "推理可能用完整个上限，导致回答被截断。",
   "Reasoning effort": "推理强度",
   "Reasoning level for requests that do not choose one, such as those from VS Code or many agents. A request that sets it always wins. Levels only change anything on models whose template accepts them; Off works on every reasoning model.": "用于未选择推理级别的请求，例如来自 VS Code 或许多代理的请求。指定了级别的请求始终优先。级别仅对模板支持的模型有效；“关闭”对所有推理模型都有效。",
   "Reasoning models think before answering (those tokens count toward the response limit). The list shows the levels the loaded model's template accepts, and \"Model default\" lets the model choose. Turning it off sends enable_thinking:false and /no_think; some reasoning-only models (e.g. R1) may still think regardless.": "推理模型在回答前会先思考（这些 token 计入响应上限）。列表显示已加载模型模板所接受的级别，「模型默认」则交由模型自行决定。关闭后会发送 enable_thinking:false 与 /no_think；但某些纯推理模型（例如 R1）可能仍会思考。",

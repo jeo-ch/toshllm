@@ -1325,7 +1325,6 @@
   "Real-server tests and optimization for MoE models.": "実サーバーでのテストとMoEモデルの最適化。",
   "Reasoning": "推論",
   "Reasoning as plain text (external clients)": "推論を素のテキストで出す(外部クライアント向け)",
-  "Reasoning can use up this whole limit and cut the answer.": "推論がこの上限をすべて使い、回答が途切れることがあります。",
   "Reasoning effort": "推論の深さ",
   "Reasoning level for requests that do not choose one, such as those from VS Code or many agents. A request that sets it always wins. Levels only change anything on models whose template accepts them; Off works on every reasoning model.": "VS Code や多くのエージェントのように、推論レベルを指定しないリクエストに使うレベルです。指定したリクエストが常に優先されます。レベルはテンプレートが対応するモデルでのみ効きます。「オフ」は推論するすべてのモデルで効きます。",
   "Reasoning models think before answering (those tokens count toward the response limit). The list shows the levels the loaded model's template accepts, and \"Model default\" lets the model choose. Turning it off sends enable_thinking:false and /no_think; some reasoning-only models (e.g. R1) may still think regardless.": "推論モデルは回答する前に考えます（それらのトークンは応答の上限に含まれます）。一覧には読み込み済みモデルのテンプレートが受け付けるレベルが表示され、「モデルの既定値」を選ぶとモデルに判断を委ねられます。オフにすると enable_thinking:false と /no_think を送りますが、推論専用モデル（例: R1）はオンにしていても思考する場合があります。",

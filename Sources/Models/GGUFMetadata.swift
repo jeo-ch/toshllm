@@ -123,6 +123,17 @@ private func ggufBytesPerElement(_ typeID: UInt32) -> Double {
     }
 }
 
+/// The byte count a tensor descriptor claims, clamped to UInt64's range:
+/// `elements` accumulates with a wrapping multiply and bytes-per-element is
+/// fractional for most quants, so the product can leave the range where
+/// `UInt64(Double)` traps. Downstream only reads these as Double byte
+/// estimates (Server.swift), so saturate instead of trapping.
+private func saturatingTensorBytes(elements: UInt64, tensorType: UInt32) -> UInt64 {
+    let product = Double(elements) * ggufBytesPerElement(tensorType)
+    guard product.isFinite, product >= 0, product < 0x1p64 else { return UInt64.max }
+    return UInt64(product)
+}
+
 enum GGUFMetadataCache {
     private struct FileKey: Hashable {
         let path: String
@@ -433,22 +444,30 @@ enum GGUFMetadataCache {
                                     expertBytesPerLayer: 0, otherBytesPerLayer: 0)
 
         let siblings = splitSiblings(of: path)
-        if siblings.count > 1 {
-            var merged = empty
-            for part in siblings where FileManager.default.fileExists(atPath: part) {
-                let flags = parseTensorFlagsOne(at: part)
-                merged = GGUFTensorFlags(
-                    hasNextNTensor: merged.hasNextNTensor || flags.hasNextNTensor,
-                    hasTurboQuantTensor: merged.hasTurboQuantTensor || flags.hasTurboQuantTensor,
-                    hasBF16Tensor: merged.hasBF16Tensor || flags.hasBF16Tensor,
-                    hasExpertScaleTensor: merged.hasExpertScaleTensor || flags.hasExpertScaleTensor,
-                    expertBytesPerLayer: merged.expertBytesPerLayer &+ flags.expertBytesPerLayer,
-                    otherBytesPerLayer: merged.otherBytesPerLayer &+ flags.otherBytesPerLayer)
-            }
-            return merged
+        let parts = siblings.count > 1 ? siblings.filter { FileManager.default.fileExists(atPath: $0) } : [path]
+        var merged = empty
+        var layers: [Int: LayerBytes] = [:]
+        for part in parts {
+            guard let (flags, partLayers) = parseTensorFlagsOne(at: part) else { continue }
+            merged = GGUFTensorFlags(
+                hasNextNTensor: merged.hasNextNTensor || flags.hasNextNTensor,
+                hasTurboQuantTensor: merged.hasTurboQuantTensor || flags.hasTurboQuantTensor,
+                hasBF16Tensor: merged.hasBF16Tensor || flags.hasBF16Tensor,
+                hasExpertScaleTensor: merged.hasExpertScaleTensor || flags.hasExpertScaleTensor,
+                expertBytesPerLayer: 0, otherBytesPerLayer: 0)
+            layers.merge(partLayers) { LayerBytes(expert: $0.expert &+ $1.expert, other: $0.other &+ $1.other) }
         }
+        // the first layer with experts stands for the model: MoE models may open with dense layers
+        let layer = layers.keys.sorted().first { layers[$0]!.expert > 0 }.flatMap { layers[$0] } ?? layers[0]
+        return GGUFTensorFlags(
+            hasNextNTensor: merged.hasNextNTensor, hasTurboQuantTensor: merged.hasTurboQuantTensor,
+            hasBF16Tensor: merged.hasBF16Tensor, hasExpertScaleTensor: merged.hasExpertScaleTensor,
+            expertBytesPerLayer: layer?.expert ?? 0, otherBytesPerLayer: layer?.other ?? 0)
+    }
 
-        return parseTensorFlagsOne(at: path)
+    private struct LayerBytes {
+        var expert: UInt64 = 0
+        var other: UInt64 = 0
     }
 
     /// MTP detection only needs one tensor name. Searching the mapped header is
@@ -488,10 +507,8 @@ enum GGUFMetadataCache {
         return false
     }
 
-    private static func parseTensorFlagsOne(at path: String) -> GGUFTensorFlags {
-        let empty = GGUFTensorFlags(hasNextNTensor: false, hasTurboQuantTensor: false, hasBF16Tensor: false,
-                                    hasExpertScaleTensor: false,
-                                    expertBytesPerLayer: 0, otherBytesPerLayer: 0)
+    private static func parseTensorFlagsOne(at path: String) -> (GGUFTensorFlags, [Int: LayerBytes])? {
+        let empty: (GGUFTensorFlags, [Int: LayerBytes])? = nil
         guard let data = readPrefix(at: path, limit: 32 * 1024 * 1024) else { return empty }
         var cursor = GGUFDataCursor(data: data)
         guard cursor.readBytes(count: 4) == Data([0x47, 0x47, 0x55, 0x46]),
@@ -509,8 +526,7 @@ enum GGUFMetadataCache {
         var hasTurboQuant = false
         var hasBF16 = false
         var hasExpertScale = false
-        var expertBytes: UInt64 = 0
-        var otherBytes: UInt64 = 0
+        var layers: [Int: LayerBytes] = [:]
         for _ in 0..<tensorCount {
             guard let name = cursor.readString(maxLength: 1 << 20),
                   let dimensions = cursor.readUInt32(), dimensions <= 8 else { return empty }
@@ -521,26 +537,11 @@ enum GGUFMetadataCache {
             }
             guard let tensorType = cursor.readUInt32(),
                   cursor.readUInt64() != nil else { return empty }
-            if name.hasPrefix("blk.0.") {
-                // The tensor descriptors are untrusted. `elements` is accumulated
-                // with a wrapping multiply, and bytes-per-element is fractional
-                // for most quants, so the product can leave UInt64's range — where
-                // `UInt64(Double)` traps. Downstream only reads these as Double
-                // byte estimates (Server.swift), so saturate instead of trapping.
-                let product = Double(elements) * ggufBytesPerElement(tensorType)
-                let bytes: UInt64
-                if product.isFinite, product >= 0, product < 0x1p64 {
-                    bytes = UInt64(product)
-                } else {
-                    bytes = UInt64.max
-                }
-                if name.contains("_exps.") {
-                    let (sum, overflow) = expertBytes.addingReportingOverflow(bytes)
-                    expertBytes = overflow ? UInt64.max : sum
-                } else {
-                    let (sum, overflow) = otherBytes.addingReportingOverflow(bytes)
-                    otherBytes = overflow ? UInt64.max : sum
-                }
+            if name.hasPrefix("blk."), let dot = name.dropFirst(4).firstIndex(of: "."),
+               let il = Int(name[name.index(name.startIndex, offsetBy: 4)..<dot]) {
+                let bytes = saturatingTensorBytes(elements: elements, tensorType: tensorType)
+                if name.contains("_exps.") { layers[il, default: LayerBytes()].expert &+= bytes }
+                else { layers[il, default: LayerBytes()].other &+= bytes }
             }
             hasNextN = hasNextN || name.contains(".nextn.")
             hasTurboQuant = hasTurboQuant || tensorType == 45 || tensorType == 46
@@ -548,9 +549,9 @@ enum GGUFMetadataCache {
             if name.hasSuffix("_exps.scale") { hasExpertScale = true }
         }
 
-        return GGUFTensorFlags(hasNextNTensor: hasNextN, hasTurboQuantTensor: hasTurboQuant,
-                               hasBF16Tensor: hasBF16, hasExpertScaleTensor: hasExpertScale,
-                               expertBytesPerLayer: expertBytes, otherBytesPerLayer: otherBytes)
+        return (GGUFTensorFlags(hasNextNTensor: hasNextN, hasTurboQuantTensor: hasTurboQuant,
+                                hasBF16Tensor: hasBF16, hasExpertScaleTensor: hasExpertScale,
+                                expertBytesPerLayer: 0, otherBytesPerLayer: 0), layers)
     }
 }
 

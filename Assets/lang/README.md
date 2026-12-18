@@ -36,19 +36,19 @@ hand.
 |---|---|---|
 | Spanish (Español) | `es` | Built-in (100%) |
 | English (English) | `en` | Built-in (100%) |
-| Italian (Italiano) | `it` | 98% (2021/2056) |
+| Italian (Italiano) | `it` | 98% (2020/2055) |
 | German (Deutsch) | `de` | not started |
 | French (Français) | `fr` | not started |
 | Portuguese (Português) | `pt` | not started |
-| Chinese (Simplified) (简体中文) | `zh` | 98% (2021/2056) |
-| Japanese (日本語) | `ja` | 98% (2021/2056) |
+| Chinese (Simplified) (简体中文) | `zh` | 98% (2020/2055) |
+| Japanese (日本語) | `ja` | 98% (2020/2055) |
 | Korean (한국어) | `ko` | not started |
-| Russian (Русский) | `ru` | 98% (2021/2056) |
+| Russian (Русский) | `ru` | 98% (2020/2055) |
 | Hindi (हिन्दी) | `hi` | not started |
 | Turkish (Türkçe) | `tr` | not started |
 | Dutch (Nederlands) | `nl` | not started |
 | Polish (Polski) | `pl` | not started |
-| Ukrainian (Українська) | `uk` | 98% (2024/2056) |
+| Ukrainian (Українська) | `uk` | 98% (2023/2055) |
 
 <!-- STATUS:END -->
 

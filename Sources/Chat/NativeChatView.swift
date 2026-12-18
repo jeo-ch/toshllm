@@ -273,8 +273,12 @@ struct NativeChatView: View {
         return "\(whisperLoadPolicyRaw)-\(whisperModelID)-\(gpuIndex)-\(models.whisperModelInstalled(model))-\(String(describing: server.state))"
     }
 
-    private var reasoningFillsMaxTokens: Bool {
-        thinkingEnabled && (ChatStore.reasoningBudget(for: reasoningEffort) ?? 0) >= maxTokens
+    private var clampedReasoningBudget: Int? {
+        guard thinkingEnabled,
+              let raw = ChatStore.reasoningBudget(for: reasoningEffort),
+              let clamped = ChatStore.clampedReasoningBudget(for: reasoningEffort, maxTokens: maxTokens),
+              clamped < raw else { return nil }
+        return clamped
     }
 
     private var maxTokensIsLarge: Bool {
@@ -1310,9 +1314,9 @@ struct NativeChatView: View {
                             "This limit reserves more than half the context for a single response."),
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
-            } else if reasoningFillsMaxTokens {
-                Label(loc.t("El razonamiento puede gastar todo este límite y cortar la respuesta.",
-                            "Reasoning can use up this whole limit and cut the answer."),
+            } else if let capped = clampedReasoningBudget {
+                Label(loc.t("El presupuesto de razonamiento se limita a \(capped.formatted()) tokens para dejar margen a la respuesta.",
+                            "Reasoning budget is capped at \(capped.formatted()) tokens to reserve room for the answer."),
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
             }
