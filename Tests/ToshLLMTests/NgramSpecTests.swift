@@ -47,6 +47,9 @@ final class NgramSpecTests: XCTestCase {
             return XCTFail("expected --spec-type in \(args)")
         }
         XCTAssertEqual(args[i + 1], "ngram-simple")
+        // the measured sizes, not the engine defaults: see docs/benchmark-protocol.md
+        XCTAssertEqual(args[args.firstIndex(of: "--spec-ngram-simple-size-n")! + 1], "16")
+        XCTAssertEqual(args[args.firstIndex(of: "--spec-ngram-simple-size-m")! + 1], "16")
     }
 
     func testTheRouterPresetMirrorsTheArgument() {

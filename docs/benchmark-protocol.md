@@ -68,3 +68,29 @@
   3. **重复但发散的文本是负资产**（rewrite_b -5~6%）：命中了 n-gram 但续写 diverge，草稿被拒、验证白算。这正是 Strata"按实测接受率门控"的实证理由——llama.cpp 的 ngram-simple 没有这种自适应门控。
   4. 待第二轮回答：更长的 lookup（size-n 16/24，更高精度命中）能否保住 rewrite_a 收益、收窄 rewrite_b 损失。
 - **未测**：35B-A3B MoE + DMoE 配置（应用主战场；ngram 与 MTP 互斥，MTP 模型上 ngram 不可达——本矩阵只对无 MTP 头的模型有直接意义）；采样温度 >0；更长上下文。
+
+### 2026-12-19 ngram 参数矩阵第二轮（精度假设，同日同机）
+
+- **五要素**：同第一轮（同机、同模型、同负载、同引擎）；4 臂 × 2 轮交错；原始记录
+  `/tmp/ngram-ab-round2.json`。新臂：`size-n 16 + size-m 16`、`size-n 24 + size-m 16`。
+- **结果**（中位 tg t/s）：
+
+| 臂 | rewrite_a | rewrite_b | prose |
+|---|---|---|---|
+| baseline | 41.09 | 43.04 | 45.02 |
+| default（12/48/1） | 49.49（+20.4%） | 40.24（-6.5%） | 44.83（-0.4%） |
+| **n16-m16（16/16/1）** | **49.91（+21.5%）** | **42.91（-0.3%）** | 44.98（-0.1%） |
+| n24-m16（24/16/1） | 41.09（0.0%） | 43.12（+0.2%） | 45.16（+0.3%） |
+
+- **输出一致性**：全部臂逐字符相同（`output_differences: none`）。跨轮复现：baseline
+  rewrite_a 40.85（R1）vs 41.09（R2），default 49.55 vs 49.49——轮间漂移 <1%。
+- **结论**：
+  1. **精度假设成立**：更长的 lookup（16-gram）命中更精确——rewrite_a 收益全保（+21.5%），
+     rewrite_b 的发散损失从 -6.5% 收窄到 -0.3%；更短的草稿上限（16）减少拒绝草稿的验证浪费。
+  2. size-n 24 过度特异：短 prompt 里找不到 24-gram 命中，收益归零——lookup 长度存在 sweet spot。
+  3. **推荐默认（本引擎/本硬件类、无 MTP 头模型）：`--spec-ngram-simple-size-n 16 --spec-ngram-simple-size-m 16`**，
+     已落入 `ServerSettings.ngramSpecArgs`（4b255a0 的暴露通道）。引擎默认（12/48）不推荐：
+     发散负载 -6%。
+  4. router INI 预设无法携带这两个参数（引擎未给它们映射环境变量）——router 模式仍用引擎默认，
+     已在代码注释与 deep-dive 文档中如实记录。
+- **未测**：35B MoE + DMoE；温度 >0；>8K 上下文；MTP 模型（互斥不可达）。n24-m24+ 组合未扫。

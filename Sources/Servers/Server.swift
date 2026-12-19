@@ -1548,10 +1548,18 @@ struct ServerSettings {
     nonisolated static let mtpSamplingArgs = ["--spec-draft-sampling", "probabilistic"]
 
     /// Ngram prompt-lookup speculation: drafts come from the prompt's own repeated
-    /// context, so no draft model is loaded and no extra VRAM is held. The engine's
-    /// defaults (12-gram lookup) are the ones upstream measures with; extra arguments
-    /// still win because they are appended after these.
-    nonisolated static let ngramSpecArgs = ["--spec-type", "ngram-simple"]
+    /// context, so no draft model is loaded and no extra VRAM is held.
+    ///
+    /// The sizes are measured, not the engine defaults. On the 2B / RX 570 matrix
+    /// (docs/benchmark-protocol.md, 2026-12-19) a 16-gram lookup with a 16-token
+    /// draft cap kept the verbatim-rewrite gain (+21%) and brought the
+    /// repeated-but-divergent loss down to -0.3%, where the engine defaults
+    /// (12/48) cost -6% on that second workload and prose was flat for both.
+    /// The router preset cannot carry the sizes — the engine maps no environment
+    /// variable for them — so router mode runs the engine defaults there.
+    nonisolated static let ngramSpecArgs = ["--spec-type", "ngram-simple",
+                                            "--spec-ngram-simple-size-n", "16",
+                                            "--spec-ngram-simple-size-m", "16"]
 
     /// Every head file that describes this model, sorted by name.
     nonisolated static func mtpHeadCandidates(forModel modelPath: String) -> [String] {
