@@ -105,8 +105,11 @@ step_lint() {
 }
 
 step_whitespace() {
+    # patches/ is excluded from the whitespace check on purpose: a unified diff
+    # writes a blank context line as a single space, so every patch file with
+    # blank context trips the check - upstream's own patch files do too.
     local problems
-    problems=$(git diff --check; git diff --cached --check)
+    problems=$(git diff --check -- . ':(exclude)patches'; git diff --cached --check -- . ':(exclude)patches')
     local markers
     markers=$(git grep -l '^<<<<<<< \|^>>>>>>> ' -- . 2>/dev/null)
     if [ -z "$problems" ] && [ -z "$markers" ]; then
