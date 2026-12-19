@@ -85,16 +85,26 @@
 - **修改范围**：基准脚本 + 文档；可能加一个设置档。
 - **验证**：tg A/B 矩阵，记录硬件/版本/运行次数（Strata 测量协议，见 G7）。
 
-### G3 路由器前探预取——核实为已对齐，剩测量与覆盖确认（非新补丁）
+### G3 路由器前探预取——机制已存在且门控明确，缺的是"开启它的模式"（源码核实）
 
-- **初判修正**：深读 0033 补丁源码后确认，ToshLLM 已实现 Strata `STRATA_L3_PF` 的同族机制
-  （`read_ahead()`：当前层输入 ≈ 下一层输入，提前跑下一层 router、预测并预读 miss 专家）。
-  Strata 在其最接近 ToshLLM 的慢池配置上实测 +5.8~6.0% decode——**该收益 ToshLLM 理论上已具备**。
-- **剩余工作**（按 G7 协议）：(a) 确认 `read_ahead` 在用户实际配置（DMoE on/off、bounded cache、
-  turbo4）下是否启用——其 router 权重仅在"bounded cache 提前读"模式下保留；(b) 用 STATS
-  与 tg A/B 实测它在基线机上的真实收益，写入文档；(c) 若覆盖有缺口（如磁盘驻留专家路径），
-  评估补启用的成本。
-- **风险**：无新改动；纯测量。
+- **机制**：`llama-tosh-dmoe.cpp` 的 `read_ahead(nl)`——用当前层激活近似下一层输入、
+  提前跑下一层 router（float 权重）、取前 `n_used + n_used/2` 名，对不在 VRAM 的
+  （`vram[...] < 0`）调 `tosh_hostcache_prefetch` 预读；host executor 的 leader 循环在
+  有 miss 与无 miss 两条分支都会前探。引擎日志已报告 `read ahead N` 计数与命中率。
+- **精确门控**（源码核实）：router 权重仅在
+  `TOSH_AUTO_DISK_EXPERTS=1`（磁盘驻留专家模式）**且** host cache 开启时保留
+  （`TOSH_HC_DECODE_AHEAD=0` 可关）。**应用从不设置 `TOSH_AUTO_DISK_EXPERTS`**；
+  tosh-plan 中该开关默认关（未设 env 即 false），计划里磁盘模式显示为 DISK/REJECT 分叉。
+- **与 Strata L3_PF 的真实差异**：Strata 的 L3_PF 给 **RAM 驻留**专家做前探预读
+  （+5.8~6.0%，RTX 3090 + DDR4 慢池配置）；ToshLLM 的 host bank 本身就是 RAM 驻留
+  （专家已在内存，host 直接就地计算，**无读可预取**），前探预读只对"磁盘/有界缓存
+  溢出"模式有意义——而该模式默认关闭。
+- **行动项**（按优先级）：
+  (a) 产品决策：是否在应用侧暴露/自动启用磁盘专家模式（`TOSH_AUTO_DISK_EXPERTS`）——
+      它同时打开前探预取，并让"专家装不进 RAM"的模型可跑；需按 G7 协议实测收益与
+      磁盘延迟代价后再定默认值。
+  (b) 若启用磁盘模式：按协议测 `read ahead` 计数与 tg A/B（开/关 `TOSH_HC_DECODE_AHEAD`）。
+  (c) RAM 全驻留配置下无前探是**合理的**（无读可预取），不是缺口；Strata 数字不可直接搬。
 
 ### G4 驻留偏置路由（ROUTE_PRIOR 家族——高收益高风险，最后做）
 

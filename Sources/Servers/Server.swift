@@ -998,6 +998,12 @@ struct ServerSettings {
         // The engine logs this, so a log pasted from a bug report identifies the
         // app build even when the engine binary is older than the app.
         env["TOSH_APP_VERSION"] = AppInfo.version
+        // DMoE telemetry: a running residency line every 1024 graphs and a full
+        // report at exit (hit rate, host uploads, time per job). The engine prints
+        // nothing while Dynamic MoE is off, so these cost nothing elsewhere; a
+        // value already in the environment wins, as every Strata-style switch does.
+        if env["TOSH_DMOE_STATS"] == nil { env["TOSH_DMOE_STATS"] = "1" }
+        if env["TOSH_DMOE_STATS_EVERY"] == nil { env["TOSH_DMOE_STATS_EVERY"] = "1024" }
         // the engine's memory plan keeps its own share of the card unless the user set one
         if vramReserveMB > 0 { env["GGML_METAL_VRAM_RESERVE_MB"] = String(vramReserveMB) }
         // Physical GPU selection (consumed by the patched Metal backend, which maps

@@ -224,4 +224,26 @@ final class ServerPreflightTests: XCTestCase {
             dir.appendingPathComponent("missing.gguf").path, model: model))
         XCTAssertFalse(ServerSettings.mmprojOverrideIsUsable("", model: model))
     }
+
+    /// DMoE telemetry is on by default: the engine prints a running residency
+    /// line every 1024 graphs and a report at exit, and prints nothing while
+    /// Dynamic MoE is off. A value already in the environment wins.
+    func testEnvironmentCarriesTheDMoEStatsDefaults() {
+        let s = ServerSettings(serverBinary: "/usr/bin/true", modelPath: "/tmp/m.gguf", port: 8080,
+                               ngl: 99, ncmoe: 0, ctx: 8192, threads: 6, flashAttn: "auto",
+                               noMmap: true, jinja: true, vramReserveMB: 1024, gpuIndex: -1,
+                               extraArgs: "", cacheTypeK: "f16", cacheTypeV: "f16", mlock: false)
+        let env = s.environment
+        let process = ProcessInfo.processInfo.environment
+        if process["TOSH_DMOE_STATS"] == nil {
+            XCTAssertEqual(env["TOSH_DMOE_STATS"], "1")
+        } else {
+            XCTAssertEqual(env["TOSH_DMOE_STATS"], process["TOSH_DMOE_STATS"], "a set value wins")
+        }
+        if process["TOSH_DMOE_STATS_EVERY"] == nil {
+            XCTAssertEqual(env["TOSH_DMOE_STATS_EVERY"], "1024")
+        } else {
+            XCTAssertEqual(env["TOSH_DMOE_STATS_EVERY"], process["TOSH_DMOE_STATS_EVERY"], "a set value wins")
+        }
+    }
 }
