@@ -1,0 +1,183 @@
+# Strata 高性能机制深挖与 ToshLLM 优化机会（2026-12-19）
+
+> 承接 `upstream-analysis-strata-2026-12.md`（架构/调度/工程实践），本篇聚焦**性能机制**：
+> Strata 的每个提速手段、其实测数字、ToshLLM 的对应现状、可移植性与优先级。
+>
+> 依据材料：Strata `docs/DETAILS.md`（213KB，0.2.34/引擎 0.1.84）、27 篇专题文档
+>（BATCHING/KVA/EXPERTDEC/PREFILL_HEAD_ALIAS/BATCHED_DMA/AMD_HIP_PERFORMANCE/OLDER_GPUS 等）、
+> 本项目 92 个引擎补丁与 `llama-tosh-dmoe.cpp`（2123 行）源码盘点。
+> 论文 PDF 无法提取文本（8 页，疑为图像版），未纳入。
+
+---
+
+## 1. 前提：两个不可比的事实
+
+1. **硬件利基不同**：Strata 的 Metal 后端只支持 Apple Silicon，AMD 走 HIP（Linux/Windows RDNA）；
+   ToshLLM 的 Intel Mac + GCN（gfx803/gfx900 wave64）利基 Strata 完全未覆盖。
+   因此所有"差距"都是**机制可移植性**问题，不是"Strata 在我们的硬件上更快"。
+2. **架构基础不同**：Strata 是自建 C++ 引擎（原生 pack、GDN/QSA 混合架构、PLE n-gram 表）；
+   ToshLLM 是补丁化 llama.cpp + 标准 GGUF。内核级技巧（EXPDEC、MMVQ、int8 融合 prompt）
+   绑定其代码库，只能借思想、不能搬代码。
+
+---
+
+## 2. ToshLLM 已经对齐甚至更强的部分（诚实盘点）
+
+对照 Strata 文档逐项核实过本项目源码/补丁，以下机制**已存在**，不应重复建设：
+
+| Strata 机制 | 实测收益（Strata） | ToshLLM 对应 |
+|---|---|---|
+| 自适应专家层（热度学习 + 换入换出） | 核心卖点 | `llama-tosh-dmoe.cpp`：LFU + 惰性逐图衰减（decay 0.98）+ margin 晋升 + prefill 路由加权（tok_decay）+ wide/vram_promote 模式 |
+| FETCH margin 晋升（路由差值门槛） | +5~10% decode | DMoE `margin`/`promo_stop`/`prefill_promote` 同族机制 |
+| EXCHANGE_ROTATE（所有权移交免拷贝） | 同 token、省 ~1.4GiB 锁页内存 | `TOSH_DMOE_HOST_EXCHANGE` |
+| 提示路径借用缓存槽（lend） | 8GB 卡 chunk 增大 | `LEND`/`LEND_RESERVE`/`LEND_TAIL`/`PREFILL_ARENA` |
+| Batched DMA（成组上传） | 实验性，未证明提速 | **0019 已实现且更完整**：backend `read_batch_begin/end` 把小同步读并成一个设备往返 |
+| 下一层专家磁盘预读 | — | 0033（disk lookahead）、0019（预取） |
+| **路由器前探预取（L3_PF 同族）** | decode +5.8~6.0%（RTX 3090 + DDR4，慢池配置） | **0033 已实现**：`read_ahead()` 用当前层输入近似下一层输入、提前跑下一层 router 预测其 miss 专家并预读（"the next layer's input differs from this one's by this layer's update alone, so its router applied here picks most of the experts it will ask for"）——与 Strata L3_PF 同一思想同一近似 |
+| 共享专家与 host 专家重叠 | — | 0063（35B shared expert ∥ host experts） |
+| KV 量化家族（int8/q4/k8v4） | k8v4 -23% KV | turbo KV（0013/0083 wave64 协作版）、prism-ternary（0014）、量化 KV 类型已暴露 |
+| MTP 投机 + prompt lookup | MTP 2.4-3.2 token/pass；lookup 代码编辑 +6-11% | MTP（0028/0040，含按架构调宽）、DFlash、**ngram-simple 已暴露（4b255a0）** |
+| 会话缓存/检查点（槽位保留） | 首 token 2.2-2.4s→0.17-0.22s | `--slot-save-path`、`--cache-reuse 256`、0038/0039/0073 槽位前缀补丁、双槽建议（39b225c） |
+| decode 内核家族（MMVQ/EXPDEC/多列） | 逐位精确提速 | wave64 matvec（0004/0005）、toshgemm（0006/0007）、q2_k matvec（0036）、低比特 decode（0053）、短行满车道（0065）、mxfp4 值表（0079）、router 归一化+共享门融合（0058） |
+| 按模型实测校准 | — | `prefetchCliffByModel`（扫描实测预取崩溃点并门控）、`measuredProfile`、TOSH_AUTO 运行时文件（引擎写实际计划、应用读回） |
+| 确定性模式 | ~3% 代价换可复现 | 未做（llama.cpp `--seed` 可组合起步，见前报告 P2-4） |
+
+**结论**：机制清单上 ToshLLM 的 DMoE 与 Strata 自适应层是同代产物，部分（读批处理、槽位借用、
+路由器前探）更完整或已对齐。真正的差距集中在下面各项——多数不是"缺机制"，而是"缺闭环"或"缺数据"。
+
+---
+
+## 3. 关键差距与优化项（按 收益×可行性 排序）
+
+### G1 运行时闭环校准（最大差距，对慢 CPU 池机器收益最大）
+
+- **Strata 做法**（DETAILS「Speed settings」，全部默认开）：
+  - `pcie-frac` 自动精化：起始为探测值，**头几个 decode 窗**用 CPU 池每 miss 专家实测时间精化为
+    `L/(L+kR)`（R=池速率，k 从 30GB/s 的 1.85 线性降到 12GB/s 的 0.8），限 [0.10,0.95]、至多改 3 次。
+    实测：单卡 4 worker **56→79 tok/s**、2 worker **31→63 tok/s**；2×12GB 层分割 decode **+12%**。
+  - `PREFILL_CPU_SHARE_AUTO`：CPU 分担上限按探测的链路速度定（T*=3.4×F，F=缺失专家流式时间）；
+    14.1GB/s 下 4K prompt **4273→2077ms**（×0.49）。
+  - 验证窗大小跟随实测轮次时间（`STRATA_SPEC_FIXED` 才固定）。
+- **ToshLLM 现状**：TOSH_AUTO 计划**启动前**静态选定（VRAM/RAM 估算 + 按模型实测 cliff 门控）；
+  DMoE 的 decay/margin 是固定默认；`TOSH_DMOE_STATS` 与 `dmoe_report_at_exit()` 已收集
+  驻留率/上传量/稀有度分布——**数据在，反馈环不在**。
+- **建议**：分两阶段。阶段一（应用层，低风险）：把 DMoE 统计接入现有遥测（ServerTelemetryView），
+  让用户/我们看见命中率与 host 上传量。阶段二（引擎补丁）：有界自动精化——用窗口命中率与
+  CPU/GPU 分段时间在运行中微调 margin/host 份额（仿 Strata 规则：改动次数封顶、范围夹紧、
+  日志一行说明状态）。
+- **预期收益**：Strata 同族规则在配置不足的机器上 decode +10~42%；基线机（i5-10500 + RX 570，
+  DDR4 ~30GB/s）恰是 Strata 规则针对的"慢池"区间。
+- **风险**：中（引擎热路径）；输出可能受舍入影响（Strata 注明"last bits"级差异）。
+- **修改范围**：`llama-tosh-dmoe.cpp` + Server.swift 遥测；不动内核。
+- **验证**：同日 tg/pp A/B（开/关精化）+ STATS 命中率 + needle/质量门槛 + 长会话稳定性。
+
+### G2 ngram/lookup 参数的实测调优（立即可做，零引擎改动）
+
+- **Strata 做法**：lookup 窗上限 `--lookup-max-t 12`（单卡 serve 默认 12，>8 的部分拆两个 8 组）；
+  文件改写类负载 decode **+11~14%**（A6000）、**+13~18%**（P100）；普通散文/代码 ±1% 内；
+  16 上限在改写类再多 1-3 点但部分散文 -3~4%。**按实测接受率与成本门控**，不是一刀切。
+- **ToshLLM 现状**：ngram-simple 刚以引擎默认暴露（size-n 12 / size-m 48 / min-hits 1），
+  **未做任何 A/B**——size-m 48 是否符合本引擎语义、默认是否最优，都未验证。
+- **建议**：用现有 Benchmarks 模块跑参数矩阵（size-n × size-m × min-hits × 负载类型：
+  散文/代码/改写/引用），产出推荐默认值写进文档与设置提示；必要时应用层加"改写优先"档。
+- **预期收益**：改写/引用类 +10% 级（Strata 数字），其他负载中性。
+- **风险**：低（纯参数与文档）。
+- **修改范围**：基准脚本 + 文档；可能加一个设置档。
+- **验证**：tg A/B 矩阵，记录硬件/版本/运行次数（Strata 测量协议，见 G7）。
+
+### G3 路由器前探预取——核实为已对齐，剩测量与覆盖确认（非新补丁）
+
+- **初判修正**：深读 0033 补丁源码后确认，ToshLLM 已实现 Strata `STRATA_L3_PF` 的同族机制
+  （`read_ahead()`：当前层输入 ≈ 下一层输入，提前跑下一层 router、预测并预读 miss 专家）。
+  Strata 在其最接近 ToshLLM 的慢池配置上实测 +5.8~6.0% decode——**该收益 ToshLLM 理论上已具备**。
+- **剩余工作**（按 G7 协议）：(a) 确认 `read_ahead` 在用户实际配置（DMoE on/off、bounded cache、
+  turbo4）下是否启用——其 router 权重仅在"bounded cache 提前读"模式下保留；(b) 用 STATS
+  与 tg A/B 实测它在基线机上的真实收益，写入文档；(c) 若覆盖有缺口（如磁盘驻留专家路径），
+  评估补启用的成本。
+- **风险**：无新改动；纯测量。
+
+### G4 驻留偏置路由（ROUTE_PRIOR 家族——高收益高风险，最后做）
+
+- **Strata 做法与教训**（完整弧线，值得全文照抄其诚实）：`ROUTE_PRIOR=1.5` 让 router 偏向已在
+  卡上的专家：RTX 3060 12GB IQ3_XXS 故事 **+15%**、代码 **+37%** decode；**但**长 agent 会话
+  质量下降（10 任务通过 4.5 vs 关闭时 5.6；2.0 档出现复制/代码缺陷）→ 曾默认开、**10-29 被
+  owner 决策收回为 opt-in**，UI 只在 ≤13GB 独显卡显示，附任务级质检说明。
+- **ToshLLM 现状**：无路由影响（`TOSH_DMOE_MASK` 是正确性矩阵测试开关，非性能偏置）。
+- **建议**：仅当 G1-G3 落地且**质量 harness 就绪**（Strata 式：任务通过率 + 强制 token KL 对照，
+  参照其 DECISION-TAIL-SKIP 文档格式）后，做 ≤8GB 卡的 opt-in 档；文档原样继承其质量警告。
+- **预期收益**：小显存卡 decode +15~37%（Strata 数字，幅度依缓存命中率）。
+- **风险**：高（质量回归是实测过的）；必须 opt-in + 质检门。
+- **修改范围**：router 补丁 + 设置行 + 质检脚本。
+- **验证**：Strata 式任务套件 + KL 对照 + tg A/B。
+
+### G5 专家热度画像 + 用户轨迹重排
+
+- **Strata 做法**：随发布携带按模型排序的专家画像（`make_profile.py` 从 `--dump-routing trace.bin`
+  生成；`--expert-profile fixed ranked`；用户轨迹 `--reorder` 优先）。其 AMD 实测配置干脆
+  **关自适应层**（`--adapt-every 0 --pcie-frac 0`）用固定排序画像 + resident CPU experts——
+  说明某些配置下静态画像不输自适应层。
+- **ToshLLM 现状**：驻留每会话**冷启动**（LFU 现学）；STATS 计数器已有（上传量/驻留率/稀有度），
+  但没有"导出路由轨迹→生成画像→播种驻留"的链路。
+- **建议**：(a) 引擎加路由轨迹导出（STATS 基础设施上扩展）；(b) 工具脚本用本项目自己的基准
+  prompt 集为热门 MoE（Qwen3-30B-A3B、Qwen4-35B 等）生成排序画像；(c) 应用侧用画像播种
+  初始驻留（首turn 命中率↑）。
+- **预期收益**：首 turn TTFT 与初期命中率改善；小卡稳态可能 +数个百分点（Strata AMD 配置佐证）。
+- **风险**：低-中（数据工件 + 工具，不动内核热路径）。
+- **修改范围**：DMoE 统计导出 + 新脚本 + 应用播种逻辑。
+- **验证**：首 turn 命中率/TTFT A/B；画像 vs 冷启动的稳态对照。
+
+### G6 输出头/提示缓冲 VRAM 轮用（4GB 卡的 prefill 天花板）
+
+- **Strata 做法**（`--prefill-head-alias`，opt-in，8GB 卡）：输出头（417MiB）只在生成时需要、
+  提示缓冲只在读 prompt 时需要 → 启动时卸头（MTP 草稿行先拷出），头的 VRAM 计入空闲
+  （缓存槽 508→749），prompt 路径借槽；首个生成 token 前读回（中位 20ms）。
+  **chunk 阶梯实测**：256→2048 token 对应 prefill 185.5→667.1 tok/s——小显存卡上
+  **prefill 速度几乎只由 chunk 大小决定**。
+- **ToshLLM 现状**：4GB 卡同样受 chunk 天花板约束；现有对策是压力下降 MTP 头（0064）+
+  turbo KV + auto plan，没有"头/提示缓冲轮用"。
+- **建议**：先做**可行性 spike**（llama.cpp 图对头张量的常驻假设、Metal 缓冲生命周期、
+  与 DMoE arena 的相互作用），评估后再决定是否立项。预期是深水区引擎手术。
+- **预期收益**：若落地，4GB 卡 prefill 大幅提升（Strata 阶梯 ×chunk 扩大）。
+- **风险**：高（复杂度/正确性）；spike 先行避免沉没成本。
+- **验证**：spike 报告（可行性、内存账、回退路径）→ 若立项：chunk 大小 + prefill tg 对照。
+
+### G7 基准协议硬化（零风险，其他一切的地基）
+
+- **Strata 做法**（BENCHMARK_PROTOCOL/AMD_HIP_PERFORMANCE）：专用空闲服务器、**臂间重启引擎**、
+  以引擎日志时序记录为数据源、合成 prompt 序列固定、"**绝不把被取消请求的时序行当吞吐证据**"、
+  同日对照、社区报告须写明未测内容。
+- **ToshLLM 现状**：Benchmarks 模块（llama-bench 解析、真实负载、中位数）已有，但缺
+  "臂间重启/日志为准/排除取消请求/同日基线"这些协议规则。
+- **建议**：把协议写进 CONTRIBUTING/基准模块注释与输出头；G1-G6 的任何 A/B 都按此执行。
+- **风险**：无。
+
+---
+
+## 4. 评估过、判定不移植的机制
+
+| 机制 | 不移植的原因 |
+|---|---|
+| KVA 近似 late-layer 读取（prompt +11~28%） | 绑定其原生混合架构的可别名状态（GDN 递归/QSA 页）；标准 transformer GGUF 无此状态。**借其做法**：任何近似优化必须带任务套件 + KL 质检、opt-in、文档写明质量代价（其 split-24 agent 0/10 的教训） |
+| Route tail skip（×1.29 decode） | Strata 自己默认关（KL 0.0126、top-1 一致率 97.3%）；质量换速度的先例已按 G4 的教训处理 |
+| Green Contexts / batched DMA / cudaMemcpyBatchAsync | NVIDIA 专属；batched DMA 在 Strata 自己都标注"未证明提速"，且 ToshLLM 0019 已有更完整的读批处理 |
+| AVX-512 VNNI / hybrid 线程亲和 / hipBLASLt 校准表 | 基线机 Comet Lake 无 AVX-512；Intel Mac 无大小核；Metal 无 hipBLASLt |
+| Strata 模型包格式（Q2_0/GSQ-RCO/SQ-64/NVFP4） | 其自有量化家族与分发模式；ToshLLM 走标准 GGUF + 量化推荐，已有 0036（q2_k matvec）等自家格式支持 |
+| Strata 引擎内核本体（EXPDEC/MMVQ/int8 融合） | 代码库不同；ToshLLM 的 wave64/toshgemm 家族是同一思想在其硬件上的对应物（见第 2 节表） |
+
+---
+
+## 5. 建议实施顺序
+
+```
+G7 基准协议（立即，纸面规则）
+ → G2 ngram 参数 A/B（立即，零引擎改动，产出推荐默认值）
+ → G3 前探预取的覆盖确认与实测（零新改动，纯测量；收益理论上已在）
+ → G1 阶段一 DMoE 统计进遥测（应用层，低风险）
+ → G5 热度画像 + 轨迹导出（数据 + 工具）
+ → G1 阶段二 运行时闭环精化（引擎，最大收益，需 G7 协议护航）
+ → G4 驻留偏置路由（仅当质量 harness 就绪；opt-in + 质检门）
+ → G6 头/缓冲轮用 spike（4GB 卡 prefill，深水区，先评估后立项）
+```
+
+每项完成都按 Strata 文化记录：硬件、版本、运行次数、中位数/区间、未测内容——
+这些数字是下一个决策的依据，不是装饰。
