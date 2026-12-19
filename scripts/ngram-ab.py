@@ -72,8 +72,13 @@ ARMS = {
     "ngram-default": ["--spec-type", "ngram-simple"],
     "ngram-m8": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "8"],
     "ngram-m16": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "16"],
+    "ngram-n16-m16": ["--spec-type", "ngram-simple",
+                      "--spec-ngram-simple-size-n", "16", "--spec-ngram-simple-size-m", "16"],
+    "ngram-n24-m16": ["--spec-type", "ngram-simple",
+                      "--spec-ngram-simple-size-n", "24", "--spec-ngram-simple-size-m", "16"],
 }
-ARM_ORDER = ["baseline", "ngram-default", "ngram-m8", "ngram-m16"]
+ARM_ORDER = ["baseline", "ngram-default", "ngram-m8", "ngram-m16",
+             "ngram-n16-m16", "ngram-n24-m16"]
 
 # This build prints "eval time = X ms / N tokens"; older ones print "/ N runs".
 # The lookbehind keeps "prompt eval time" lines out of the eval match.

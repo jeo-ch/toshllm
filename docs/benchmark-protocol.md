@@ -42,3 +42,29 @@
 ## 历史测量
 
 （按日期追加：日期、五要素、结果、结论。Strata 的 `docs/bench-results/` 是格式参照。）
+
+### 2026-12-19 ngram-simple 参数矩阵第一轮（Qwen3-VL-2B，机制验证）
+
+- **五要素**：iMac20,1（i5-10500，64GB DDR4）+ AMD RX 570 4GB（gfx803，wave64），macOS 15.8.4 x86_64；
+  引擎 = 固定点 309dc3403 + 92 补丁（含 0126，12-18 重建）；模型 = Qwen3-VL-2B-Instruct-Q8_0.gguf
+  （1.83GB，`-ngl 99` 全驻留，ctx 8192，temperature 0，max_tokens 384）；负载 = 3 个固定 prompt
+  （rewrite_a：JSON 逐字复述改键名；rewrite_b：Markdown 复述改版本号/勾选框；prose：开放式问答对照）；
+  4 臂 × 2 轮交错（正/反序），臂间全新服务器进程 + 暖机丢弃；原始记录 `/tmp/ngram-ab-full.json`
+  （脚本自动生成的当轮副本；`--out` 持久化）。
+- **结果**（中位 tg t/s，两轮）：
+
+| 臂 | rewrite_a | rewrite_b | prose |
+|---|---|---|---|
+| baseline | 40.85 | 43.16 | 45.05 |
+| ngram-default（12/48/1） | **49.55（+21.3%）** | **40.52（-6.1%）** | 44.91（-0.3%） |
+| ngram-m8（12/8/1） | 41.01（+0.4%） | 43.27（+0.3%） | 44.97（-0.2%） |
+| ngram-m16（12/16/1） | 48.20（+18.0%） | 40.98（-5.1%） | 44.92（-0.3%） |
+
+- **输出一致性门槛**：全部臂 × prompt 的贪心文本逐字符相同（`output_differences: none`）——
+  投机未改变答案，速度数字可用。
+- **结论**：
+  1. ngram-simple 在"逐字复述型"负载上真实提速（+18~21%），无命中负载零开销（prose 平坦）——机制在本引擎/Metal/wave64 路径上工作正常。
+  2. **Strata 式短草稿（m8）在本模型上无收益**——与 Strata 在其硬件/模型上的 +11~14% 相反；短窗的验证开销摊不薄。
+  3. **重复但发散的文本是负资产**（rewrite_b -5~6%）：命中了 n-gram 但续写 diverge，草稿被拒、验证白算。这正是 Strata"按实测接受率门控"的实证理由——llama.cpp 的 ngram-simple 没有这种自适应门控。
+  4. 待第二轮回答：更长的 lookup（size-n 16/24，更高精度命中）能否保住 rewrite_a 收益、收窄 rewrite_b 损失。
+- **未测**：35B-A3B MoE + DMoE 配置（应用主战场；ngram 与 MTP 互斥，MTP 模型上 ngram 不可达——本矩阵只对无 MTP 头的模型有直接意义）；采样温度 >0；更长上下文。
