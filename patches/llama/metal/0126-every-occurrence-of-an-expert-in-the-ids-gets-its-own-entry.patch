@@ -1,0 +1,1459 @@
+--- a/ggml/src/ggml-metal/kernels/mul_mm.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm.metal
+@@ -601,19 +601,26 @@
+         ushort   ntg[[threads_per_threadgroup]]) {
+     const short ide = tpitg; // expert id
+ 
+-    uint32_t n_all = 0;
++    // per expert: entry count (pass 1), replaced by the base offset of the slice (pass 2)
++    threadgroup uint32_t * cnt = (threadgroup uint32_t *) (shmem);
++    threadgroup uint32_t * bas = cnt + args.ne02;
+ 
+-    device int32_t * ids_i32 = (device int32_t *) hids + ide*args.ne21;
++    // staging of the ids of ntg tokens
++    threadgroup uint16_t * sids = (threadgroup uint16_t *) (bas + args.ne02);
+ 
++    // pass 1: count the entries of this expert - every occurrence of this expert within the
++    // ids is an entry (duplicate ids produce multiple entries for the same token)
++    uint32_t n_all = 0;
++
+     for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
+         if (i21 + tpitg < args.ne21) {
+             device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+ 
+-            threadgroup uint16_t * sids = (threadgroup uint16_t *) shmem + tpitg*ne20;
+-
++            // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup
+             #pragma unroll(ne20)
+             for (short i20 = 0; i20 < ne20; i20++) {
+-                sids[i20] = src2_i32[i20];
++                const int32_t id = src2_i32[i20];
++                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+             }
+         }
+ 
+@@ -624,24 +631,96 @@
+                 break;
+             }
+ 
+-            threadgroup const uint16_t * sids = (threadgroup const uint16_t *) shmem + t*ne20;
++            threadgroup const uint16_t * sids_t = sids + t*ne20;
+ 
+-            short sel = 0;
+             #pragma unroll(ne20)
+             for (short i20 = 0; i20 < ne20; i20++) {
+-                sel += (sids[i20] == ide)*(i20 + 1);
++                n_all += sids_t[i20] == ide;
+             }
+-
+-            ids_i32[n_all] = (i21 + t)*ne20 + sel - 1;
+-
+-            n_all += sel > 0;
+         }
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+ 
+-    device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
+-    tpe_u32[ide] = n_all;
++    cnt[ide] = n_all;
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
++    // every slice is padded by one entry for the uniform dummy store of pass 2 - and each
++    // expert publishes its (base, count) pair for the matmul kernel to index the compact list
++    if (tpitg == 0) {
++        uint32_t base = 0;
++        device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
++
++        for (int e = 0; e < args.ne02; ++e) {
++            bas[e] = base;
++            tpe_u32[2*e    ] = base;
++            tpe_u32[2*e + 1] = cnt[e];
++            base += cnt[e] + 1;
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // pass 2: write the entries of this expert into its slice of the compact list
++    device int32_t * ids_i32 = (device int32_t *) (hids);
++
++    uint32_t ient = bas[ide];
++
++    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
++        if (i21 + tpitg < args.ne21) {
++            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
++
++            #pragma unroll(ne20)
++            for (short i20 = 0; i20 < ne20; i20++) {
++                sids[tpitg*ne20 + i20] = src2_i32[i20];
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (short t = 0; t < ntg; t++) {
++            if (i21 + t >= args.ne21) {
++                break;
++            }
++
++            threadgroup const uint16_t * sids_t = sids + t*ne20;
++
++            short first = -1;
++            short n_ents = 0;
++
++            #pragma unroll(ne20)
++            for (short i20 = 0; i20 < ne20; i20++) {
++                const short hit = sids_t[i20] == ide;
++
++                first = hit && first < 0 ? i20 : first;
++                n_ents += hit;
++            }
++
++            // one store per token for every thread, regardless of the match - conditional
++            // stores of the divergent lanes are very slow - the dummy value of the tokens
++            // without a match lands on the padding slot of this slice and is never read
++            ids_i32[ient] = first >= 0 ? (i21 + t)*ne20 + first : 0;
++
++            if (n_ents > 1) {
++                // duplicate ids: the remaining matches of this token
++                short j = 1;
++
++                #pragma unroll(ne20)
++                for (short i20 = 0; i20 < ne20; i20++) {
++                    if (sids_t[i20] == ide && i20 != first) {
++                        ids_i32[ient + j] = (i21 + t)*ne20 + i20;
++                        j += 1;
++                    }
++                }
++            }
++
++            ient += n_ents;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+ }
+ 
+ // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
+@@ -684,7 +763,8 @@
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiitg[[thread_index_in_threadgroup]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        uint3  tgpg[[threadgroups_per_grid]]) {
+ #ifdef GGML_METAL_HAS_TENSOR
+     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
+     threadgroup S1 * sb = (threadgroup S1 *)(shmem + 4096);
+@@ -708,277 +788,315 @@
+     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
+     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
+ 
+-    const int32_t neh1 = tpe_u32[im];
++    // map0 publishes one (base, count) pair per expert into the compact entry list
++    const int32_t base = (int32_t) tpe_u32[2*im];
++    const int32_t neh1 = (int32_t) tpe_u32[2*im + 1];
+ 
+-    if (r1 >= neh1) {
+-        return;
+-    }
++    // The grid is sized by the token count, but an expert whose ids repeat holds more
++    // entries than tiles exist for it: every tile walks its expert's entries in strides
++    // of its own coverage. Without duplicate ids the loop runs exactly once, as before.
++    const int stride = (int) tgpg.x * NR1;
+ 
+-    // if this block is of 64x32 shape or smaller
+-    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+-    const short nr1 = (    neh1 - r1 < NR1) ? (    neh1 - r1) : NR1;
++    for (int e0 = r1; e0 < neh1; e0 += stride) {
+ 
+-    // a thread shouldn't load data outside of the matrix
+-    const short lr0  = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
+-    const short lr1  = ((short)tiitg/NL1)      < nr1 ? ((short)tiitg/NL1)      : nr1 - 1;
+-    const short lr1b = ((short)tiitg/NL1 + 32) < nr1 ? ((short)tiitg/NL1 + 32) : nr1 - 1;
++        // if this block is of 64x32 shape or smaller
++        const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
++        const short nr1 = (    neh1 - e0 < NR1) ? (    neh1 - e0) : NR1;
+ 
+-    const short il0 = (tiitg % NL0);
++        // a thread shouldn't load data outside of the matrix
++        const short lr0  = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
++        const short lr1  = ((short)tiitg/NL1)      < nr1 ? ((short)tiitg/NL1)      : nr1 - 1;
++        const short lr1b = ((short)tiitg/NL1 + 32) < nr1 ? ((short)tiitg/NL1 + 32) : nr1 - 1;
+ 
+-    short il = il0;
+-
+-    const int id  = ids_i32[im*args.ne21 + r1 + lr1];
+-    const int idb = NLR == 8 ? ids_i32[im*args.ne21 + r1 + lr1b] : 0;
++        const short il0 = (tiitg % NL0);
+ 
+-    // int, not short: the AMD Metal compiler miscompiles device address math
+-    // built from short indices with ids-derived dynamic bases (reads zeros/junk
+-    // for every token with id >= 256, i.e. token index >= 128)
+-    const int i11 = (id % args.ne20) % args.ne11;
+-    const int i12 = (id / args.ne20);
+-    const int i13 = 0;
++        short il = il0;
+ 
+-    const int i11b = (idb % args.ne20) % args.ne11;
+-    const int i12b = (idb / args.ne20);
++        const int id  = ids_i32[base + e0 + lr1];
++        const int idb = NLR == 8 ? ids_i32[base + e0 + lr1b] : 0;
+ 
+-    // Virtual 32-wide subgroup and lane; == sgitg/tiisg on wave32, keeps the
+-    // tile offsets, store and scatter wave-agnostic on wave64.
+-    const short lane = tiitg % 32;
+-    const short vsg  = tiitg / 32;
++        // int, not short: the AMD Metal compiler miscompiles device address math
++        // built from short indices with ids-derived dynamic bases (reads zeros/junk
++        // for every token with id >= 256, i.e. token index >= 128)
++        const int i11 = (id % args.ne20) % args.ne11;
++        const int i12 = (id / args.ne20);
++        const int i13 = 0;
+ 
+-    const uint64_t offset0 = im*args.nb02 + i13*args.nb03;
+-    const short    offset1 = il0/nl;
++        const int i11b = (idb % args.ne20) % args.ne11;
++        const int i12b = (idb / args.ne20);
+ 
+-    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
++        // Virtual 32-wide subgroup and lane; == sgitg/tiisg on wave32, keeps the
++        // tile offsets, store and scatter wave-agnostic on wave64.
++        const short lane = tiitg % 32;
++        const short vsg  = tiitg / 32;
+ 
+-    const short iy = 8*(tiitg % NL1);
++        const uint64_t offset0 = im*args.nb02 + i13*args.nb03;
++        const short    offset1 = il0/nl;
+ 
+-    device const T1 * y = (device const T1 *)(src1
+-        + args.nb13*i13
+-        + args.nb12*i12
+-        + args.nb11*i11
+-        + args.nb10*iy);
++        device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+ 
+-    device const T1 * yb = (device const T1 *)(src1
+-        + args.nb13*i13
+-        + args.nb12*i12b
+-        + args.nb11*i11b
+-        + args.nb10*iy);
++        const short iy = 8*(tiitg % NL1);
+ 
+-    // skip the upper half of the token tile when the expert did not fill it
+-    constexpr short NR1H = NR1/2;
++        device const T1 * y = (device const T1 *)(src1
++            + args.nb13*i13
++            + args.nb12*i12
++            + args.nb11*i11
++            + args.nb10*iy);
+ 
+-    const bool has_hi = nr1 > NR1H;
++        device const T1 * yb = (device const T1 *)(src1
++            + args.nb13*i13
++            + args.nb12*i12b
++            + args.nb11*i11b
++            + args.nb10*iy);
+ 
+-    // power-of-two rescaling
+-    const float s1_inv   = FC_mul_mm_id_amax ? ((device const float *) amax)[0] : 1.0f;
+-    const float s1_scale = FC_mul_mm_id_amax ? ((device const float *) amax)[1] : 1.0f;
++        // skip the upper half of the token tile when the expert did not fill it
++        constexpr short NR1H = NR1/2;
+ 
+-#ifndef GGML_METAL_HAS_TENSOR
+-    // Manual tiled path for GPUs without simdgroup matrix; simdgroup path otherwise.
+-    const short lr = lane % 8; // row within an 8-row block of sa
+-    const short lc = lane / 8; // low 2 bits of the output column
++        const bool has_hi = nr1 > NR1H;
+ 
+-    // an expert narrower than the tile leaves whole simdgroups on padding columns; they still
+-    // load and hit the barriers, they just skip the products
+-    const bool sg_live = 16*(NLR == 8 ? vsg : vsg/2) < nr1;
++        // power-of-two rescaling
++        const float s1_inv   = FC_mul_mm_id_amax ? ((device const float *) amax)[0] : 1.0f;
++        const float s1_scale = FC_mul_mm_id_amax ? ((device const float *) amax)[1] : 1.0f;
+ 
+-    // manual path: NLRx4 register tile per lane, rows 8*rr + lr, cols lc + 4*cc
+-    // of the simdgroup's output subtile
+-    float acc[NLR][4];
+-    S0_8x8 ma[4];
+-    S1_8x8 mb[2];
++    #ifndef GGML_METAL_HAS_TENSOR
++        // Manual tiled path for GPUs without simdgroup matrix; simdgroup path otherwise.
++        const short lr = lane % 8; // row within an 8-row block of sa
++        const short lc = lane / 8; // low 2 bits of the output column
+ 
+-    simdgroup_float8x8 mc[8];
++        // an expert narrower than the tile leaves whole simdgroups on padding columns; they still
++        // load and hit the barriers, they just skip the products
++        const bool sg_live = 16*(NLR == 8 ? vsg : vsg/2) < nr1;
+ 
+-    if (FC_mul_mm_manual) {
+-        for (short i = 0; i < NLR; i++) { for (short j = 0; j < 4; j++) { acc[i][j] = 0.f; } }
+-    } else {
+-        for (short i = 0; i < 8; i++){
+-            mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+-        }
+-    }
++        // manual path: NLRx4 register tile per lane, rows 8*rr + lr, cols lc + 4*cc
++        // of the simdgroup's output subtile
++        float acc[NLR][4];
++        S0_8x8 ma[4];
++        S1_8x8 mb[2];
+ 
+-#else
+-    auto tA  = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
++        simdgroup_float8x8 mc[8];
+ 
+-    // sb is [NR1][NK] row-major
+-    auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,             dextents<int32_t, 2>(NK, NR1H));
+-    auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
++        if (FC_mul_mm_manual) {
++            for (short i = 0; i < NLR; i++) { for (short j = 0; j < 4; j++) { acc[i][j] = 0.f; } }
++        } else {
++            for (short i = 0; i < 8; i++){
++                mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
++            }
++        }
+ 
+-    mpp::tensor_ops::matmul2d<
+-        mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+-        execution_simdgroups<4>> mm;
++    #else
++        auto tA  = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+ 
+-    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
+-    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB1), float>();
+-#endif
++        // sb is [NR1][NK] row-major
++        auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,             dextents<int32_t, 2>(NK, NR1H));
++        auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
+ 
+-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+-#ifndef GGML_METAL_HAS_TENSOR
+-        // load data and store to threadgroup memory
+-        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
++        mpp::tensor_ops::matmul2d<
++            mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++            execution_simdgroups<4>> mm;
+ 
+-            // no need for dequantization
+-            for (short i = 0; i < 16; i++) {
+-                const short sx = 2*il0 + i/8;
+-                const short sy = (tiitg/NL0)/8;
++        auto cT0 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
++        auto cT1 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB1), float>();
++    #endif
+ 
+-              //const short lx = i%8;
+-              //const short ly = (tiitg/NL0)%8;
+-                const short lx = (tiitg/NL0)%8;
+-                const short ly = i%8;
++        for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
++    #ifndef GGML_METAL_HAS_TENSOR
++            // load data and store to threadgroup memory
++            if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-                const short ib = 8*sx + sy;
++                // no need for dequantization
++                for (short i = 0; i < 16; i++) {
++                    const short sx = 2*il0 + i/8;
++                    const short sy = (tiitg/NL0)/8;
+ 
+-                // manual path stores row-major within the 8x8 block so (k, k+1)
+-                // pairs sit contiguous for its packed-half2 compute loop
+-                const short el = FC_mul_mm_manual ? (8*lx + ly) : (8*ly + lx);
++                  //const short lx = i%8;
++                  //const short ly = (tiitg/NL0)%8;
++                    const short lx = (tiitg/NL0)%8;
++                    const short ly = i%8;
+ 
+-                *(sa + 64*ib + el) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : (S0) 0;
+-            }
+-        } else {
+-            S0_4x4 temp_a;
+-            if (FC_mul_mm_manual && has_dequantize_words<block_q>()) {
+-                dequantize_words(x, il, temp_a);
++                    const short ib = 8*sx + sy;
++
++                    // manual path stores row-major within the 8x8 block so (k, k+1)
++                    // pairs sit contiguous for its packed-half2 compute loop
++                    const short el = FC_mul_mm_manual ? (8*lx + ly) : (8*ly + lx);
++
++                    *(sa + 64*ib + el) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : (S0) 0;
++                }
+             } else {
+-                dequantize_func(x, il, temp_a);
+-            }
++                S0_4x4 temp_a;
++                if (FC_mul_mm_manual && has_dequantize_words<block_q>()) {
++                    dequantize_words(x, il, temp_a);
++                } else {
++                    dequantize_func(x, il, temp_a);
++                }
+ 
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            const short sy = (tiitg/NL0)/8;
+-            const short lx = (tiitg/NL0)%8;
++                const short sy = (tiitg/NL0)/8;
++                const short lx = (tiitg/NL0)%8;
+ 
+-            if (FC_mul_mm_manual) {
+-                const short ib0 = 8*(2*il0    ) + sy;
+-                const short ib1 = 8*(2*il0 + 1) + sy;
++                if (FC_mul_mm_manual) {
++                    const short ib0 = 8*(2*il0    ) + sy;
++                    const short ib1 = 8*(2*il0 + 1) + sy;
+ 
+-                *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 0) = temp_a[0];
+-                *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 4) = temp_a[1];
+-                *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 0) = temp_a[2];
+-                *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 4) = temp_a[3];
+-            } else {
+-                FOR_UNROLL (short i = 0; i < 16; i++) {
+-                    const short sx = 2*il0 + i/8;
+-                    const short ly = i%8;
+-                    const short ib = 8*sx + sy;
++                    *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 0) = temp_a[0];
++                    *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 4) = temp_a[1];
++                    *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 0) = temp_a[2];
++                    *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 4) = temp_a[3];
++                } else {
++                    FOR_UNROLL (short i = 0; i < 16; i++) {
++                        const short sx = 2*il0 + i/8;
++                        const short ly = i%8;
++                        const short ib = 8*sx + sy;
+ 
+-                    *(sa + 64*ib + (8*ly + lx)) = temp_a[i/4][i%4];
++                        *(sa + 64*ib + (8*ly + lx)) = temp_a[i/4][i%4];
++                    }
+                 }
+             }
+-        }
+ 
+-        {
+-            const short ncb = NLR == 8 ? 8 : 4;
++            {
++                const short ncb = NLR == 8 ? 8 : 4;
+ 
+-            const short sx = (tiitg%NL1);
+-            const short sy = (tiitg/NL1)/8;
+-            const short ly = (tiitg/NL1)%8;
++                const short sx = (tiitg%NL1);
++                const short sy = (tiitg/NL1)/8;
++                const short ly = (tiitg/NL1)%8;
+ 
+-            const short ib = ncb*sx + sy;
++                const short ib = ncb*sx + sy;
+ 
+-            const bool colb = NLR == 8 && (short)tiitg/NL1 + 32 < nr1;
++                const bool colb = NLR == 8 && (short)tiitg/NL1 + 32 < nr1;
+ 
+-            if (FC_mul_mm_bc_inp) {
+-                for (short i = 0; i < 8; ++i) {
+-                    *(sb + 64*ib + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) (*((device T1 *) y + i) * (T1) s1_inv) : 0;
+-                }
+-                if (colb) {
++                if (FC_mul_mm_bc_inp) {
+                     for (short i = 0; i < 8; ++i) {
+-                        *(sb + 64*(ib + 4) + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) (*((device T1 *) yb + i) * (T1) s1_inv) : 0;
++                        *(sb + 64*ib + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) (*((device T1 *) y + i) * (T1) s1_inv) : 0;
+                     }
++                    if (colb) {
++                        for (short i = 0; i < 8; ++i) {
++                            *(sb + 64*(ib + 4) + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) (*((device T1 *) yb + i) * (T1) s1_inv) : 0;
++                        }
++                    }
++                } else {
++                    *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)((*((device T1_2x4 *) y)) * (T1) s1_inv);
++                    if (colb) {
++                        *(threadgroup S1_2x4 *)(sb + 64*(ib + 4) + 8*ly) = (S1_2x4)((*((device T1_2x4 *) yb)) * (T1) s1_inv);
++                    }
+                 }
+-            } else {
+-                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)((*((device T1_2x4 *) y)) * (T1) s1_inv);
+-                if (colb) {
+-                    *(threadgroup S1_2x4 *)(sb + 64*(ib + 4) + 8*ly) = (S1_2x4)((*((device T1_2x4 *) yb)) * (T1) s1_inv);
+-                }
+             }
+-        }
+-#else
+-        // load data and store to threadgroup memory
+-        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
++    #else
++            // load data and store to threadgroup memory
++            if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            // no need for dequantization
+-            for (short i = 0; i < 16; i++) {
+-                const short sx = 2*il0 + i/8;
+-                const short sy = (tiitg/NL0)/8;
++                // no need for dequantization
++                for (short i = 0; i < 16; i++) {
++                    const short sx = 2*il0 + i/8;
++                    const short sy = (tiitg/NL0)/8;
+ 
+-                const short lx = i%8;
+-                const short ly = (tiitg/NL0)%8;
+-                //const short lx = (tiitg/NL0)%8;
+-                //const short ly = i%8;
++                    const short lx = i%8;
++                    const short ly = (tiitg/NL0)%8;
++                    //const short lx = (tiitg/NL0)%8;
++                    //const short ly = i%8;
+ 
+-                *(sa + NK*(8*sy + ly) + 8*sx + lx) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : 0;
+-            }
+-        } else {
+-            S0_4x4 temp_a;
+-            dequantize_func(x, il, temp_a);
++                    *(sa + NK*(8*sy + ly) + 8*sx + lx) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : 0;
++                }
++            } else {
++                S0_4x4 temp_a;
++                dequantize_func(x, il, temp_a);
+ 
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            FOR_UNROLL (short i = 0; i < 16; i++) {
+-                const short sx = 2*il0 + i/8;
+-                const short sy = (tiitg/NL0)/8;
+-
+-                const short lx = i%8;
+-                const short ly = (tiitg/NL0)%8;
+-                //const short lx = (tiitg/NL0)%8;
+-                //const short ly = i%8;
+-
+-                *(sa + NK*(8*sy + ly) + 8*sx + lx) = temp_a[i/4][i%4];
++                FOR_UNROLL (short i = 0; i < 16; i++) {
++                    const short sx = 2*il0 + i/8;
++                    const short sy = (tiitg/NL0)/8;
++
++                    const short lx = i%8;
++                    const short ly = (tiitg/NL0)%8;
++                    //const short lx = (tiitg/NL0)%8;
++                    //const short ly = i%8;
++
++                    *(sa + NK*(8*sy + ly) + 8*sx + lx) = temp_a[i/4][i%4];
++                }
+             }
+-        }
+ 
+-        if (FC_mul_mm_bc_inp) {
+-            for (short i = 0; i < 8; ++i) {
++            if (FC_mul_mm_bc_inp) {
++                for (short i = 0; i < 8; ++i) {
++                    const short sx = (tiitg%NL1);
++                    const short sy = (tiitg/NL1)/8;
++
++                    const short lx = i;
++                    const short ly = (tiitg/NL1)%8;
++                    //const short lx = (tiitg/NL1)%8;
++                    //const short ly = i;
++
++                    *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) (*((device T1 *) y + i) * (T1) s1_inv) : 0;
++                }
++            } else {
+                 const short sx = (tiitg%NL1);
+                 const short sy = (tiitg/NL1)/8;
+ 
+-                const short lx = i;
++                //const short lx = i;
+                 const short ly = (tiitg/NL1)%8;
+                 //const short lx = (tiitg/NL1)%8;
+                 //const short ly = i;
+ 
+-                *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) (*((device T1 *) y + i) * (T1) s1_inv) : 0;
++                *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)((*((device T1_2x4 *) y)) * (T1) s1_inv);
+             }
+-        } else {
+-            const short sx = (tiitg%NL1);
+-            const short sy = (tiitg/NL1)/8;
++    #endif
+ 
+-            //const short lx = i;
+-            const short ly = (tiitg/NL1)%8;
+-            //const short lx = (tiitg/NL1)%8;
+-            //const short ly = i;
++            il = (il + 2 < nl) ? il + 2 : il % 2;
++            x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+ 
+-            *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)((*((device T1_2x4 *) y)) * (T1) s1_inv);
+-        }
+-#endif
++            y  += NK;
++            yb += NK;
+ 
+-        il = (il + 2 < nl) ? il + 2 : il % 2;
+-        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
++            threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        y  += NK;
+-        yb += NK;
++    #ifndef GGML_METAL_HAS_TENSOR
++            // load matrices from threadgroup memory and conduct outer products
++            threadgroup const S0 * lsma = (sa + (NLR == 8 ? 0 : 4*64*(vsg%2)));
++            threadgroup const S1 * lsmb = (sb + 2*64*(NLR == 8 ? vsg : vsg/2));
+ 
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++            constexpr short bstride = (NLR == 8 ? 8 : 4)*64;
+ 
+-#ifndef GGML_METAL_HAS_TENSOR
+-        // load matrices from threadgroup memory and conduct outer products
+-        threadgroup const S0 * lsma = (sa + (NLR == 8 ? 0 : 4*64*(vsg%2)));
+-        threadgroup const S1 * lsmb = (sb + 2*64*(NLR == 8 ? vsg : vsg/2));
++            if (FC_mul_mm_manual && sg_live) {
++                if (FC_mul_mm_acc_f32) {
++                    for (short ik = 0; ik < NK/8; ik++) {
++                        // packed rank-1 updates on (k, k+1) pairs: half the instructions of the
++                        // scalar loop; partials flush to float every 8-deep slice for precision
++                        vec<float,2> pacc[NLR][4];
+ 
+-        constexpr short bstride = (NLR == 8 ? 8 : 4)*64;
++                        FOR_UNROLL (short k = 0; k < 8; k += 2) {
++                            vec<S0,2> av[NLR];
++                            vec<S1,2> bv[4];
++                            for (short rr = 0; rr < NLR; rr++) {
++                                av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
++                            }
++                            for (short cc = 0; cc < 4; cc++) {
++                                const short col = lc + 4*cc;
++                                bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*(col/8) + 8*(col%8) + k);
++                            }
++                            for (short rr = 0; rr < NLR; rr++) {
++                                for (short cc = 0; cc < 4; cc++) {
++                                    // mul+add: no bfloat2 fma() overload; fast math contracts it anyway
++                                    const vec<float,2> p = vec<float,2>(av[rr])*vec<float,2>(bv[cc]);
++                                    pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
++                                }
++                            }
++                        }
+ 
+-        if (FC_mul_mm_manual && sg_live) {
+-            if (FC_mul_mm_acc_f32) {
+-                for (short ik = 0; ik < NK/8; ik++) {
+-                    // packed rank-1 updates on (k, k+1) pairs: half the instructions of the
+-                    // scalar loop; partials flush to float every 8-deep slice for precision
+-                    vec<float,2> pacc[NLR][4];
++                        for (short rr = 0; rr < NLR; rr++) {
++                            for (short cc = 0; cc < 4; cc++) {
++                                acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
++                            }
++                        }
+ 
++                        lsma += 8*64;
++                        lsmb += bstride;
++                    }
++                } else {
++                    // pacc lives across the whole NK, as the dense kernel already does: flushing it
++                    // once per 8-deep slice cost four times the float conversions
++                    vec<S0,2> pacc[NLR][4];
++
+                     FOR_UNROLL (short k = 0; k < 8; k += 2) {
+                         vec<S0,2> av[NLR];
+                         vec<S1,2> bv[4];
+@@ -991,199 +1109,167 @@
+                         }
+                         for (short rr = 0; rr < NLR; rr++) {
+                             for (short cc = 0; cc < 4; cc++) {
+-                                // mul+add: no bfloat2 fma() overload; fast math contracts it anyway
+-                                const vec<float,2> p = vec<float,2>(av[rr])*vec<float,2>(bv[cc]);
++                                const vec<S0,2> p = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]);
+                                 pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
+                             }
+                         }
+                     }
+-
+-                    for (short rr = 0; rr < NLR; rr++) {
+-                        for (short cc = 0; cc < 4; cc++) {
+-                            acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+-                        }
+-                    }
+-
+                     lsma += 8*64;
+                     lsmb += bstride;
+-                }
+-            } else {
+-                // pacc lives across the whole NK, as the dense kernel already does: flushing it
+-                // once per 8-deep slice cost four times the float conversions
+-                vec<S0,2> pacc[NLR][4];
+ 
+-                FOR_UNROLL (short k = 0; k < 8; k += 2) {
+-                    vec<S0,2> av[NLR];
+-                    vec<S1,2> bv[4];
+-                    for (short rr = 0; rr < NLR; rr++) {
+-                        av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+-                    }
+-                    for (short cc = 0; cc < 4; cc++) {
+-                        const short col = lc + 4*cc;
+-                        bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*(col/8) + 8*(col%8) + k);
+-                    }
+-                    for (short rr = 0; rr < NLR; rr++) {
+-                        for (short cc = 0; cc < 4; cc++) {
+-                            const vec<S0,2> p = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]);
+-                            pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
+-                        }
+-                    }
+-                }
+-                lsma += 8*64;
+-                lsmb += bstride;
+-
+-                for (short ik = 1; ik < NK/8; ik++) {
+-                    // widening only bv halves its reads for four extra registers; it pays on the
+-                    // 8x4 tile and measures worse on the 4x4 one
+-                    if (NLR == 8) {
+-                        FOR_UNROLL (short k = 0; k < 8; k += 4) {
+-                            vec<S1,4> bv[4];
+-                            for (short cc = 0; cc < 4; cc++) {
+-                                const short col = lc + 4*cc;
+-                                bv[cc] = *(threadgroup const vec<S1,4> *)(lsmb + 64*(col/8) + 8*(col%8) + k);
++                    for (short ik = 1; ik < NK/8; ik++) {
++                        // widening only bv halves its reads for four extra registers; it pays on the
++                        // 8x4 tile and measures worse on the 4x4 one
++                        if (NLR == 8) {
++                            FOR_UNROLL (short k = 0; k < 8; k += 4) {
++                                vec<S1,4> bv[4];
++                                for (short cc = 0; cc < 4; cc++) {
++                                    const short col = lc + 4*cc;
++                                    bv[cc] = *(threadgroup const vec<S1,4> *)(lsmb + 64*(col/8) + 8*(col%8) + k);
++                                }
++                                FOR_UNROLL (short h = 0; h < 2; h++) {
++                                    vec<S0,2> av[NLR];
++                                    for (short rr = 0; rr < NLR; rr++) {
++                                        av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k + 2*h);
++                                    }
++                                    for (short rr = 0; rr < NLR; rr++) {
++                                        for (short cc = 0; cc < 4; cc++) {
++                                            const vec<S0,2> b2 = h == 0 ? vec<S0,2>(bv[cc].xy) : vec<S0,2>(bv[cc].zw);
++                                            pacc[rr][cc] = vec<S0,2>(av[rr])*b2 + pacc[rr][cc];
++                                        }
++                                    }
++                                }
+                             }
+-                            FOR_UNROLL (short h = 0; h < 2; h++) {
++                        } else {
++                            FOR_UNROLL (short k = 0; k < 8; k += 2) {
+                                 vec<S0,2> av[NLR];
++                                vec<S1,2> bv[4];
+                                 for (short rr = 0; rr < NLR; rr++) {
+-                                    av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k + 2*h);
++                                    av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+                                 }
++                                for (short cc = 0; cc < 4; cc++) {
++                                    const short col = lc + 4*cc;
++                                    bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*(col/8) + 8*(col%8) + k);
++                                }
+                                 for (short rr = 0; rr < NLR; rr++) {
+                                     for (short cc = 0; cc < 4; cc++) {
+-                                        const vec<S0,2> b2 = h == 0 ? vec<S0,2>(bv[cc].xy) : vec<S0,2>(bv[cc].zw);
+-                                        pacc[rr][cc] = vec<S0,2>(av[rr])*b2 + pacc[rr][cc];
++                                        // mul+add: no bfloat2 fma() overload; fast math contracts it anyway
++                                        pacc[rr][cc] = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]) + pacc[rr][cc];
+                                     }
+                                 }
+                             }
+                         }
+-                    } else {
+-                        FOR_UNROLL (short k = 0; k < 8; k += 2) {
+-                            vec<S0,2> av[NLR];
+-                            vec<S1,2> bv[4];
+-                            for (short rr = 0; rr < NLR; rr++) {
+-                                av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+-                            }
+-                            for (short cc = 0; cc < 4; cc++) {
+-                                const short col = lc + 4*cc;
+-                                bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*(col/8) + 8*(col%8) + k);
+-                            }
+-                            for (short rr = 0; rr < NLR; rr++) {
+-                                for (short cc = 0; cc < 4; cc++) {
+-                                    // mul+add: no bfloat2 fma() overload; fast math contracts it anyway
+-                                    pacc[rr][cc] = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]) + pacc[rr][cc];
+-                                }
+-                            }
+-                        }
++
++                        lsma += 8*64;
++                        lsmb += bstride;
+                     }
+ 
+-                    lsma += 8*64;
+-                    lsmb += bstride;
++                    for (short rr = 0; rr < NLR; rr++) {
++                        for (short cc = 0; cc < 4; cc++) {
++                            acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
++                        }
++                    }
+                 }
++            } else if (!FC_mul_mm_manual) {
++                FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
++                    simdgroup_barrier(mem_flags::mem_none);
+ 
+-                for (short rr = 0; rr < NLR; rr++) {
+-                    for (short cc = 0; cc < 4; cc++) {
+-                        acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
++                    FOR_UNROLL (short i = 0; i < 4; i++) {
++                        simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+                     }
+-                }
+-            }
+-        } else if (!FC_mul_mm_manual) {
+-            FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+-                simdgroup_barrier(mem_flags::mem_none);
+ 
+-                FOR_UNROLL (short i = 0; i < 4; i++) {
+-                    simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+-                }
++                    simdgroup_barrier(mem_flags::mem_none);
+ 
+-                simdgroup_barrier(mem_flags::mem_none);
++                    FOR_UNROLL (short i = 0; i < 2; i++) {
++                        simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
++                    }
+ 
+-                FOR_UNROLL (short i = 0; i < 2; i++) {
+-                    simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+-                }
++                    simdgroup_barrier(mem_flags::mem_none);
+ 
+-                simdgroup_barrier(mem_flags::mem_none);
++                    FOR_UNROLL (short i = 0; i < 8; i++){
++                        simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
++                    }
+ 
+-                FOR_UNROLL (short i = 0; i < 8; i++){
+-                    simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
++                    lsma += 8*64;
++                    lsmb += 4*64;
+                 }
+-
+-                lsma += 8*64;
+-                lsmb += 4*64;
+             }
+-        }
+-#else
+-        auto sA  = tA.slice(0, 0);
+-        auto sB0 = tB0.slice(0, 0);
++    #else
++            auto sA  = tA.slice(0, 0);
++            auto sB0 = tB0.slice(0, 0);
+ 
+-        mm.run(sB0, sA, cT0);
++            mm.run(sB0, sA, cT0);
+ 
+-        if (has_hi) {
+-            auto sB1 = tB1.slice(0, 0);
++            if (has_hi) {
++                auto sB1 = tB1.slice(0, 0);
+ 
+-            mm.run(sB1, sA, cT1);
++                mm.run(sB1, sA, cT1);
++            }
++    #endif
+         }
+-#endif
+-    }
+ 
+-    // block is smaller than the tile, we should avoid writing data outside of the matrix
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
++        // block is smaller than the tile, we should avoid writing data outside of the matrix
++        threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    // the 8x4 tile's 64 columns do not fit the scratch, so it stages them in two halves
+-    for (short p = 0; p < (NLR == 8 ? 2 : 1); p++) {
+-        if (p > 0) {
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
+-        }
+-
+-#ifdef GGML_METAL_HAS_TENSOR
+-        auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc,             dextents<int32_t, 2>(NR0, NR1H));
+-        cT0.store(tC0);
+-
+-        if (has_hi) {
+-            auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H*NR0, dextents<int32_t, 2>(NR0, NR1H));
+-            cT1.store(tC1);
+-        }
+-#else
+-        threadgroup float * temp_str = ((threadgroup float *) shmem) +
+-            (NLR == 8 ? (16*(vsg & 1))*NR0 : 32*(vsg & 1) + (16*(vsg >> 1))*NR0);
++        // the 8x4 tile's 64 columns do not fit the scratch, so it stages them in two halves
++        for (short p = 0; p < (NLR == 8 ? 2 : 1); p++) {
++            if (p > 0) {
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++            }
+ 
+-        if (FC_mul_mm_manual) {
+-            // mirror the simdgroup_store layout so the scatter loop below is unchanged
+-            if (sg_live && (NLR != 8 || (vsg >> 1) == p)) {
+-                for (short rr = 0; rr < NLR; rr++) {
+-                    for (short cc = 0; cc < 4; cc++) {
+-                        temp_str[(8*rr + lr) + (lc + 4*cc)*NR0] = acc[rr][cc];
++    #ifdef GGML_METAL_HAS_TENSOR
++            auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc,             dextents<int32_t, 2>(NR0, NR1H));
++            cT0.store(tC0);
++
++            if (has_hi) {
++                auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H*NR0, dextents<int32_t, 2>(NR0, NR1H));
++                cT1.store(tC1);
++            }
++    #else
++            threadgroup float * temp_str = ((threadgroup float *) shmem) +
++                (NLR == 8 ? (16*(vsg & 1))*NR0 : 32*(vsg & 1) + (16*(vsg >> 1))*NR0);
++
++            if (FC_mul_mm_manual) {
++                // mirror the simdgroup_store layout so the scatter loop below is unchanged
++                if (sg_live && (NLR != 8 || (vsg >> 1) == p)) {
++                    for (short rr = 0; rr < NLR; rr++) {
++                        for (short cc = 0; cc < 4; cc++) {
++                            temp_str[(8*rr + lr) + (lc + 4*cc)*NR0] = acc[rr][cc];
++                        }
+                     }
+                 }
++            } else {
++                for (short i = 0; i < 8; i++) {
++                    simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
++                }
+             }
+-        } else {
+-            for (short i = 0; i < 8; i++) {
+-                simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+-            }
+-        }
+-#endif
++    #endif
+ 
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        for (short j = vsg; j < 32 && j + 32*p < nr1; j += 4) {
+-            const int id = ids_i32[im*args.ne21 + r1 + 32*p + j];
++            for (short j = vsg; j < 32 && j + 32*p < nr1; j += 4) {
++                const int id = ids_i32[base + e0 + 32*p + j];
+ 
+-            // int, not short: the AMD Metal compiler miscompiles device address math
+-            // built from short indices with ids-derived dynamic bases
+-            const int ide = id % args.ne20;
+-            const int idt = id / args.ne20;
++                // int, not short: the AMD Metal compiler miscompiles device address math
++                // built from short indices with ids-derived dynamic bases
++                const int ide = id % args.ne20;
++                const int idt = id / args.ne20;
+ 
+-            device float  * D  = (device float  *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
+-            device float4 * D4 = (device float4 *) D;
++                device float  * D  = (device float  *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
++                device float4 * D4 = (device float4 *) D;
+ 
+-            threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
+-            threadgroup float4 * C4 = (threadgroup float4 *) C;
+-
+-            int i = lane;
+-            for (; i < nr0/4; i += 32) {
+-                *(D4 + i) = *(C4 + i) * s1_scale;
+-            }
++                threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
++                threadgroup float4 * C4 = (threadgroup float4 *) C;
++
++                int i = lane;
++                for (; i < nr0/4; i += 32) {
++                    *(D4 + i) = *(C4 + i) * s1_scale;
++                }
+ 
+-            i = (4*(nr0/4)) + lane;
+-            for (; i < nr0; i += 32) {
+-                *(D + i) = *(C + i) * s1_scale;
++                i = (4*(nr0/4)) + lane;
++                for (; i < nr0; i += 32) {
++                    *(D + i) = *(C + i) * s1_scale;
++                }
+             }
+         }
+     }
+--- a/ggml/src/ggml-metal/kernels/mul_mm_w64.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_w64.metal
+@@ -328,7 +328,8 @@
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiitg[[thread_index_in_threadgroup]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        uint3  tgpg[[threadgroups_per_grid]]) {
+     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
+     threadgroup S1 * sb = (threadgroup S1 *)(shmem + 4096);
+ 
+@@ -347,248 +348,254 @@
+     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
+     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
+ 
+-    const int32_t neh1 = tpe_u32[im];
++    // map0 publishes one (base, count) pair per expert into the compact entry list
++    const int32_t base = (int32_t) tpe_u32[2*im];
++    const int32_t neh1 = (int32_t) tpe_u32[2*im + 1];
+ 
+-    if (r1 >= neh1) {
+-        return;
+-    }
++    // The grid is sized by the token count, but an expert whose ids repeat holds more
++    // entries than tiles exist for it: every tile walks its expert's entries in strides
++    // of its own coverage. Without duplicate ids the loop runs exactly once, as before.
++    const int stride = (int) tgpg.x * NR1;
+ 
+-    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+-    const short nr1 = (    neh1 - r1 < NR1) ? (    neh1 - r1) : NR1;
++    for (int e0 = r1; e0 < neh1; e0 += stride) {
+ 
+-    // a thread shouldn't load data outside of the matrix
+-    const short lr0  = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
+-    const short lr1  = ((short)tiitg/NL1)      < nr1 ? ((short)tiitg/NL1)      : nr1 - 1;
+-    const short lr1b = ((short)tiitg/NL1 + 32) < nr1 ? ((short)tiitg/NL1 + 32) : nr1 - 1;
++        const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
++        const short nr1 = (    neh1 - e0 < NR1) ? (    neh1 - e0) : NR1;
+ 
+-    const short il0 = (tiitg % NL0);
++        // a thread shouldn't load data outside of the matrix
++        const short lr0  = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
++        const short lr1  = ((short)tiitg/NL1)      < nr1 ? ((short)tiitg/NL1)      : nr1 - 1;
++        const short lr1b = ((short)tiitg/NL1 + 32) < nr1 ? ((short)tiitg/NL1 + 32) : nr1 - 1;
+ 
+-    short il = il0;
++        const short il0 = (tiitg % NL0);
+ 
+-    const int id  = ids_i32[im*args.ne21 + r1 + lr1];
+-    const int idb = NLR == 8 ? ids_i32[im*args.ne21 + r1 + lr1b] : 0;
++        short il = il0;
+ 
+-    // int, not short: the AMD Metal compiler miscompiles device address math
+-    // built from short indices with ids-derived dynamic bases (reads zeros/junk
+-    // for every token with id >= 256, i.e. token index >= 128)
+-    const int i11 = (id % args.ne20) % args.ne11;
+-    const int i12 = (id / args.ne20);
+-    const int i13 = 0;
++        const int id  = ids_i32[base + e0 + lr1];
++        const int idb = NLR == 8 ? ids_i32[base + e0 + lr1b] : 0;
+ 
+-    const int i11b = (idb % args.ne20) % args.ne11;
+-    const int i12b = (idb / args.ne20);
++        // int, not short: the AMD Metal compiler miscompiles device address math
++        // built from short indices with ids-derived dynamic bases (reads zeros/junk
++        // for every token with id >= 256, i.e. token index >= 128)
++        const int i11 = (id % args.ne20) % args.ne11;
++        const int i12 = (id / args.ne20);
++        const int i13 = 0;
+ 
+-    const uint64_t offset0 = im*args.nb02 + i13*args.nb03;
+-    const short    offset1 = il0/nl;
++        const int i11b = (idb % args.ne20) % args.ne11;
++        const int i12b = (idb / args.ne20);
+ 
+-    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
++        const uint64_t offset0 = im*args.nb02 + i13*args.nb03;
++        const short    offset1 = il0/nl;
+ 
+-    const short iy = 8*(tiitg % NL1);
++        device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+ 
+-    device const T1 * y = (device const T1 *)(src1
+-        + args.nb13*i13
+-        + args.nb12*i12
+-        + args.nb11*i11
+-        + args.nb10*iy);
++        const short iy = 8*(tiitg % NL1);
+ 
+-    device const T1 * yb = (device const T1 *)(src1
+-        + args.nb13*i13
+-        + args.nb12*i12b
+-        + args.nb11*i11b
+-        + args.nb10*iy);
++        device const T1 * y = (device const T1 *)(src1
++            + args.nb13*i13
++            + args.nb12*i12
++            + args.nb11*i11
++            + args.nb10*iy);
+ 
+-    const short lane = tiitg % 64;
+-    const short lr   = lane % 8; // row within an 8-row block of sa
+-    const short lc   = lane / 8; // column within the wave's 8-column group
++        device const T1 * yb = (device const T1 *)(src1
++            + args.nb13*i13
++            + args.nb12*i12b
++            + args.nb11*i11b
++            + args.nb10*iy);
+ 
+-    // an expert narrower than the tile leaves whole waves on padding columns; they still
+-    // load and hit the barriers, they just skip the products
+-    const bool sg_live = NLR != 8 || 32*sgitg < nr1;
++        const short lane = tiitg % 64;
++        const short lr   = lane % 8; // row within an 8-row block of sa
++        const short lc   = lane / 8; // column within the wave's 8-column group
+ 
+-    float acc[NLR][NCC];
+-    for (short i = 0; i < NLR; i++) { for (short j = 0; j < NCC; j++) { acc[i][j] = 0.f; } }
++        // an expert narrower than the tile leaves whole waves on padding columns; they still
++        // load and hit the barriers, they just skip the products
++        const bool sg_live = NLR != 8 || 32*sgitg < nr1;
+ 
+-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+-        // load data and store to threadgroup memory
+-        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
++        float acc[NLR][NCC];
++        for (short i = 0; i < NLR; i++) { for (short j = 0; j < NCC; j++) { acc[i][j] = 0.f; } }
+ 
+-            // no need for dequantization
+-            for (short i = 0; i < 16; i++) {
+-                const short sx = 2*il0 + i/8;
+-                const short sy = (tiitg/NL0)/8;
++        for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
++            // load data and store to threadgroup memory
++            if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-                const short lx = (tiitg/NL0)%8;
+-                const short ly = i%8;
++                // no need for dequantization
++                for (short i = 0; i < 16; i++) {
++                    const short sx = 2*il0 + i/8;
++                    const short sy = (tiitg/NL0)/8;
+ 
+-                const short ib = 8*sx + sy;
++                    const short lx = (tiitg/NL0)%8;
++                    const short ly = i%8;
+ 
+-                // row-major within the 8x8 block so (k, k+1) pairs sit contiguous
+-                *(sa + 64*ib + 8*lx + ly) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : (S0) 0;
+-            }
+-        } else {
+-            S0_4x4 temp_a;
+-            dequantize_func(x, il, temp_a);
++                    const short ib = 8*sx + sy;
+ 
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
++                    // row-major within the 8x8 block so (k, k+1) pairs sit contiguous
++                    *(sa + 64*ib + 8*lx + ly) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : (S0) 0;
++                }
++            } else {
++                S0_4x4 temp_a;
++                dequantize_func(x, il, temp_a);
+ 
+-            const short sy = (tiitg/NL0)/8;
+-            const short lx = (tiitg/NL0)%8;
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            const short ib0 = 8*(2*il0    ) + sy;
+-            const short ib1 = 8*(2*il0 + 1) + sy;
++                const short sy = (tiitg/NL0)/8;
++                const short lx = (tiitg/NL0)%8;
+ 
+-            *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 0) = temp_a[0];
+-            *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 4) = temp_a[1];
+-            *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 0) = temp_a[2];
+-            *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 4) = temp_a[3];
+-        }
++                const short ib0 = 8*(2*il0    ) + sy;
++                const short ib1 = 8*(2*il0 + 1) + sy;
+ 
+-        {
+-            constexpr short ncb = NLR == 8 ? 8 : 4;
++                *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 0) = temp_a[0];
++                *(threadgroup vec<S0, 4> *)(sa + 64*ib0 + 8*lx + 4) = temp_a[1];
++                *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 0) = temp_a[2];
++                *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 4) = temp_a[3];
++            }
+ 
+-            const short sx = (tiitg%NL1);
+-            const short sy = (tiitg/NL1)/8;
+-            const short ly = (tiitg/NL1)%8;
++            {
++                constexpr short ncb = NLR == 8 ? 8 : 4;
+ 
+-            const short ib = ncb*sx + sy;
++                const short sx = (tiitg%NL1);
++                const short sy = (tiitg/NL1)/8;
++                const short ly = (tiitg/NL1)%8;
+ 
+-            const bool colb = NLR == 8 && (short)tiitg/NL1 + 32 < nr1;
++                const short ib = ncb*sx + sy;
+ 
+-            if (FC_mul_mm_bc_inp) {
+-                for (short i = 0; i < 8; ++i) {
+-                    *(sb + 64*ib + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+-                }
+-                if (colb) {
++                const bool colb = NLR == 8 && (short)tiitg/NL1 + 32 < nr1;
++
++                if (FC_mul_mm_bc_inp) {
+                     for (short i = 0; i < 8; ++i) {
+-                        *(sb + 64*(ib + 4) + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) yb + i) : 0;
++                        *(sb + 64*ib + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+                     }
++                    if (colb) {
++                        for (short i = 0; i < 8; ++i) {
++                            *(sb + 64*(ib + 4) + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) yb + i) : 0;
++                        }
++                    }
++                } else {
++                    *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
++                    if (colb) {
++                        *(threadgroup S1_2x4 *)(sb + 64*(ib + 4) + 8*ly) = (S1_2x4)(*((device T1_2x4 *) yb));
++                    }
+                 }
+-            } else {
+-                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
+-                if (colb) {
+-                    *(threadgroup S1_2x4 *)(sb + 64*(ib + 4) + 8*ly) = (S1_2x4)(*((device T1_2x4 *) yb));
+-                }
+             }
+-        }
+ 
+-        il = (il + 2 < nl) ? il + 2 : il % 2;
+-        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+-
+-        y  += NK;
+-        yb += NK;
++            il = (il + 2 < nl) ? il + 2 : il % 2;
++            x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+ 
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++            y  += NK;
++            yb += NK;
+ 
+-        threadgroup const S0 * lsma = (sa + (NLR == 8 ? 0 : 4*64*(sgitg % 2)));
+-        threadgroup const S1 * lsmb = (sb + (NLR == 8 ? 4*64*sgitg : 0));
++            threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        constexpr short bstride = (NLR == 8 ? 8 : 4)*64;
++            threadgroup const S0 * lsma = (sa + (NLR == 8 ? 0 : 4*64*(sgitg % 2)));
++            threadgroup const S1 * lsmb = (sb + (NLR == 8 ? 4*64*sgitg : 0));
+ 
+-        if (sg_live) {
+-            // packed rank-1 updates on (k, k+1) pairs; partials flush to float every
+-            // 8-deep slice when the accumulator cannot hold the products
+-            if (FC_mul_mm_acc_f32) {
+-                for (short ik = 0; ik < NK/8; ik++) {
+-                    vec<float,2> pacc[NLR][NCC];
+-                    FOR_UNROLL (short k = 0; k < 8; k += 2) {
+-                        vec<S0,2> av[NLR];
+-                        vec<S1,2> bv[NCC];
+-                        for (short rr = 0; rr < NLR; rr++) {
+-                            av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
++            constexpr short bstride = (NLR == 8 ? 8 : 4)*64;
++
++            if (sg_live) {
++                // packed rank-1 updates on (k, k+1) pairs; partials flush to float every
++                // 8-deep slice when the accumulator cannot hold the products
++                if (FC_mul_mm_acc_f32) {
++                    for (short ik = 0; ik < NK/8; ik++) {
++                        vec<float,2> pacc[NLR][NCC];
++                        FOR_UNROLL (short k = 0; k < 8; k += 2) {
++                            vec<S0,2> av[NLR];
++                            vec<S1,2> bv[NCC];
++                            for (short rr = 0; rr < NLR; rr++) {
++                                av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
++                            }
++                            for (short cc = 0; cc < NCC; cc++) {
++                                bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*cc + 8*lc + k);
++                            }
++                            for (short rr = 0; rr < NLR; rr++) {
++                                for (short cc = 0; cc < NCC; cc++) {
++                                    const vec<float,2> p = vec<float,2>(av[rr])*vec<float,2>(bv[cc]);
++                                    pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
++                                }
++                            }
+                         }
+-                        for (short cc = 0; cc < NCC; cc++) {
+-                            bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*cc + 8*lc + k);
+-                        }
++
+                         for (short rr = 0; rr < NLR; rr++) {
+                             for (short cc = 0; cc < NCC; cc++) {
+-                                const vec<float,2> p = vec<float,2>(av[rr])*vec<float,2>(bv[cc]);
+-                                pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
++                                acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                             }
+                         }
+-                    }
+ 
+-                    for (short rr = 0; rr < NLR; rr++) {
+-                        for (short cc = 0; cc < NCC; cc++) {
+-                            acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+-                        }
++                        lsma += 8*64;
++                        lsmb += bstride;
+                     }
++                } else {
++                    for (short ik = 0; ik < NK/8; ik++) {
++                        vec<S0,2> pacc[NLR][NCC];
++                        FOR_UNROLL (short k = 0; k < 8; k += 2) {
++                            vec<S0,2> av[NLR];
++                            vec<S1,2> bv[NCC];
++                            for (short rr = 0; rr < NLR; rr++) {
++                                av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
++                            }
++                            for (short cc = 0; cc < NCC; cc++) {
++                                bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*cc + 8*lc + k);
++                            }
++                            for (short rr = 0; rr < NLR; rr++) {
++                                for (short cc = 0; cc < NCC; cc++) {
++                                    const vec<S0,2> p = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]);
++                                    pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
++                                }
++                            }
++                        }
+ 
+-                    lsma += 8*64;
+-                    lsmb += bstride;
+-                }
+-            } else {
+-                for (short ik = 0; ik < NK/8; ik++) {
+-                    vec<S0,2> pacc[NLR][NCC];
+-                    FOR_UNROLL (short k = 0; k < 8; k += 2) {
+-                        vec<S0,2> av[NLR];
+-                        vec<S1,2> bv[NCC];
+                         for (short rr = 0; rr < NLR; rr++) {
+-                            av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+-                        }
+-                        for (short cc = 0; cc < NCC; cc++) {
+-                            bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*cc + 8*lc + k);
+-                        }
+-                        for (short rr = 0; rr < NLR; rr++) {
+                             for (short cc = 0; cc < NCC; cc++) {
+-                                const vec<S0,2> p = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]);
+-                                pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
++                                acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                             }
+                         }
+-                    }
+ 
+-                    for (short rr = 0; rr < NLR; rr++) {
+-                        for (short cc = 0; cc < NCC; cc++) {
+-                            acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+-                        }
++                        lsma += 8*64;
++                        lsmb += bstride;
+                     }
+-
+-                    lsma += 8*64;
+-                    lsmb += bstride;
+                 }
+             }
+         }
+-    }
+ 
+-    // the scatter reuses the whole threadgroup buffer, so a 64-column tile goes out in two
+-    // passes of 32
+-    for (short p = 0; p < (NLR == 8 ? 2 : 1); p++) {
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++        // the scatter reuses the whole threadgroup buffer, so a 64-column tile goes out in two
++        // passes of 32
++        for (short p = 0; p < (NLR == 8 ? 2 : 1); p++) {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        threadgroup float * temp_str = ((threadgroup float *) shmem) + (NLR == 8 ? 0 : 32*(sgitg & 1));
++            threadgroup float * temp_str = ((threadgroup float *) shmem) + (NLR == 8 ? 0 : 32*(sgitg & 1));
+ 
+-        if (sg_live && (NLR != 8 || sgitg == p)) {
+-            for (short rr = 0; rr < NLR; rr++) {
+-                for (short cc = 0; cc < NCC; cc++) {
+-                    temp_str[(8*rr + lr) + (lc + 8*cc)*NR0] = acc[rr][cc];
++            if (sg_live && (NLR != 8 || sgitg == p)) {
++                for (short rr = 0; rr < NLR; rr++) {
++                    for (short cc = 0; cc < NCC; cc++) {
++                        temp_str[(8*rr + lr) + (lc + 8*cc)*NR0] = acc[rr][cc];
++                    }
+                 }
+             }
+-        }
+ 
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        for (short j = sgitg; j < 32 && j + 32*p < nr1; j += 2) {
+-            const int id = ids_i32[im*args.ne21 + r1 + 32*p + j];
++            for (short j = sgitg; j < 32 && j + 32*p < nr1; j += 2) {
++                const int id = ids_i32[base + e0 + 32*p + j];
+ 
+-            // int, not short: the AMD Metal compiler miscompiles device address math
+-            // built from short indices with ids-derived dynamic bases
+-            const int ide = id % args.ne20;
+-            const int idt = id / args.ne20;
++                // int, not short: the AMD Metal compiler miscompiles device address math
++                // built from short indices with ids-derived dynamic bases
++                const int ide = id % args.ne20;
++                const int idt = id / args.ne20;
+ 
+-            device float  * D  = (device float  *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
+-            device float4 * D4 = (device float4 *) D;
++                device float  * D  = (device float  *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
++                device float4 * D4 = (device float4 *) D;
+ 
+-            threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
+-            threadgroup float4 * C4 = (threadgroup float4 *) C;
++                threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
++                threadgroup float4 * C4 = (threadgroup float4 *) C;
+ 
+-            int i = lane;
+-            for (; i < nr0/4; i += 64) {
+-                *(D4 + i) = *(C4 + i);
+-            }
++                int i = lane;
++                for (; i < nr0/4; i += 64) {
++                    *(D4 + i) = *(C4 + i);
++                }
+ 
+-            i = (4*(nr0/4)) + lane;
+-            for (; i < nr0; i += 64) {
+-                *(D + i) = *(C + i);
++                i = (4*(nr0/4)) + lane;
++                for (; i < nr0; i += 64) {
++                    *(D + i) = *(C + i);
++                }
+             }
+         }
+     }
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4650,16 +4650,20 @@
+ 
+     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
+ 
+-    return ggml_type_size(GGML_TYPE_I32)*ne02;
++    // one (base, count) pair per expert
++    return 2*ggml_type_size(GGML_TYPE_I32)*ne02;
+ }
+ 
+ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
+     assert(op->op == GGML_OP_MUL_MAT_ID);
+ 
+     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
++    const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
+     const int64_t ne21 = op->src[2]->ne[1]; // n_token
+ 
+-    return ggml_type_size(GGML_TYPE_I32)*ne02*ne21;
++    // the compact list holds every (slot, token) pair once, padded by one entry per expert
++    // for the uniform dummy store of map0's pass 2
++    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
+ }
+ 
+ // gpt-oss decode: the gate and up expert mat-vecs, their per-expert bias adds and the clamped
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2317,7 +2317,8 @@
+         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+     }
+ 
+-    res.smem = (size_t) ne02*ne20*sizeof(uint16_t);
++    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
++    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
+     res.smem = GGML_PAD(res.smem, 16);
+ 
+     return res;
