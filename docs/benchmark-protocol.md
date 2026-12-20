@@ -94,3 +94,38 @@
   4. router INI 预设无法携带这两个参数（引擎未给它们映射环境变量）——router 模式仍用引擎默认，
      已在代码注释与 deep-dive 文档中如实记录。
 - **未测**：35B MoE + DMoE；温度 >0；>8K 上下文；MTP 模型（互斥不可达）。n24-m24+ 组合未扫。
+
+### 2026-12-20 ngram 矩阵第三轮（Qwen3-30B-A3B Q4_K_M，classic ncmoe，30B 级验证）
+
+- **五要素**：iMac20,1（i5-10500，64GB DDR4）+ AMD RX 570 4GB（gfx803，wave64），macOS 15.8.4 x86_64；
+  引擎 = 309dc3403 + 92 补丁；模型 = qwen3:30b（Qwen3-30B-A3B Q4_K_M，17.7GB，Ollama blob 直读，
+  NVMe）；ctx 4096，temperature 0，max_tokens 384，`-ngl auto`；
+  环境 = `TOSH_AUTO=1` + `GGML_SCHED_PREFETCH_EXPERTS=1` + `GGML_CPU_NO_REPACK=1`；
+  3 臂 × 2 轮交错，臂间全新进程 + 暖机；测量期间 Spotlight 索引在跑（load ~4，已计入噪声）；
+  原始记录 `/tmp/ngram-30b-matrix.json`。
+- **配置裁定（dry-run 取证，`TOSH_AUTO_DRY_RUN=exit`）**：DMoE 在该机器×模型组合下**不可行**——
+  全部候选因专家 arena 低于 1046 MiB 有效下限被拒（699/953/893/773/403/0 MiB 各种切法），
+  手动 `TOSH_DMOE_MIN_ARENA_MIB=600/400` 无法压低该下限；计划器回退 **CLASSIC_NCMOE**
+  （46 专家层在 host）——与应用对该模型的现有选择（`executionMode=legacy`）一致。
+  classic 基线 tg ≈ 10.4-10.8 t/s。
+- **结果**（中位 tg t/s）：
+
+| 臂 | rewrite_a | rewrite_b | prose |
+|---|---|---|---|
+| baseline | 10.47 | 10.50 | 10.72 |
+| ngram 16/16 | 10.43（-0.4%） | 10.12（-3.6%） | 10.72（0%） |
+| ngram default 12/48 | 9.83（-6.1%） | **7.92（-24.5%）** | 10.79（+0.7%） |
+
+- **输出一致性**：全臂逐字符相同（`output_differences: none`）。
+- **结论**：
+  1. **ngram 的收益是部署形态相关的**：GPU 驻留模型（2B dense）验证窗并行、权重读取一次摊销
+     → +21%；CPU 专家形态（classic ncmoe，46 层在 host）验证窗的 CPU 代价随行数线性增长，
+     摊销不回来 → 收益消失、发散负载受损。
+  2. **12/48 默认在 CPU 专家形态下是灾难**（rewrite_b -24.5%：48 token 草稿上限 = 最长 49 行
+     验证窗）；16/16 把同一负载的损失压到 -3.6%——**跨形态稳健性也支持 16/16**。
+  3. prose 对照全臂持平：无命中时零开销的结论跨模型/跨形态成立。
+  4. **应用侧行动**：ngram 开关的帮助文本已如实标注形态依赖（小模型 GPU 驻留 +21%；
+     CPU 专家形态中性或更慢）；16/16 维持为推荐值。
+- **未测**：DMoE 栈（本机该组合不可行）；MTP（无兼容草稿头）；磁盘专家模式与 read_ahead
+  （classic 模式无磁盘专家，G3 实测顺延——需要触发磁盘模式的配置，如 48GB Q6_K_XL 或更小
+  host 预算）；温度 >0；MTP 模型上的 ngram/MTP 相对值。

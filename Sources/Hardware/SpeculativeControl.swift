@@ -118,8 +118,8 @@ struct SpeculativeControl: View {
             }
             .pickerStyle(.segmented).labelsHidden().fixedSize()
         }
-        .help(loc.t("Drafts desde el contexto repetido de la conversación (editar código, citar): más rápido sin borrador ni VRAM extra. MTP y DFlash tienen prioridad.",
-                    "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence."))
+        .help(loc.t("Drafts desde contexto repetido (editar código, citar); sin borrador ni VRAM extra. Medido +21 % en un modelo pequeño residente en GPU, pero neutro o más lento cuando los expertos se calculan en la CPU.",
+                    "Drafts from repeated context (code edits, quotes); no draft model, no extra VRAM. Measured +21% on a small GPU-resident model, but neutral to slower when experts run on the CPU."))
     }
 
     private let ngramDecoder = NgramDecoder()

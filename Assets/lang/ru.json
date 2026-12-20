@@ -539,7 +539,7 @@
   "Draft": "Черновик",
   "Draft acceptance": "Принятие черновика",
   "Draft acceptance on the last response": "Принятие черновика в последнем ответе",
-  "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence.": "Черновики из повторяющегося контекста диалога (правка кода, цитаты): быстрее, без черновой модели и без дополнительной VRAM. MTP и DFlash имеют приоритет.",
+  "Drafts from repeated context (code edits, quotes); no draft model, no extra VRAM. Measured +21% on a small GPU-resident model, but neutral to slower when experts run on the CPU.": "Черновики из повторяющегося контекста (правка кода, цитаты); без черновой модели и без дополнительной VRAM. Измерено +21% на небольшой модели, размещённой в GPU, но нейтрально или медленнее, когда эксперты вычисляются на CPU.",
   "Drag the line to compare": "Перетащите линию для сравнения",
   "Drawing…": "Рисование…",
   "Drawn by the model · approximate positions": "Нарисовано моделью · примерные позиции",

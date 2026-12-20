@@ -539,7 +539,7 @@
   "Draft": "Bozza",
   "Draft acceptance": "Accettazione bozza",
   "Draft acceptance on the last response": "Accettazione bozza sull'ultima risposta",
-  "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence.": "Bozze dal contesto ripetuto della conversazione (modifiche al codice, citazioni): più veloce senza modello di bozza e senza VRAM aggiuntiva. MTP e DFlash hanno la priorità.",
+  "Drafts from repeated context (code edits, quotes); no draft model, no extra VRAM. Measured +21% on a small GPU-resident model, but neutral to slower when experts run on the CPU.": "Bozze dal contesto ripetuto (modifiche al codice, citazioni); nessun modello di bozza, nessuna VRAM extra. Misurato +21% su un modello piccolo residente in GPU, ma neutro o più lento quando gli esperti si calcolano sulla CPU.",
   "Drag the line to compare": "Trascina la linea per confrontare",
   "Drawing…": "Disegno in corso…",
   "Drawn by the model · approximate positions": "Disegnato dal modello · posizioni approssimative",

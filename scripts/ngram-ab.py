@@ -127,10 +127,15 @@ def parse_log(path):
     return pp, ev, to
 
 
-def run_arm(binary, model, port, log_path, arm_args, ctx, max_tokens, warmup):
-    cmd = [binary, "-m", model, "-ngl", "99", "-c", str(ctx),
+def run_arm(binary, model, port, log_path, arm_args, ctx, max_tokens, warmup, extra_env=None, ngl="99"):
+    cmd = [binary, "-m", model, "-ngl", ngl, "-c", str(ctx),
            "--host", "127.0.0.1", "--port", str(port), "--log-file", log_path] + arm_args
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = dict(os.environ)
+    for item in extra_env or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     try:
         if not wait_health(port, warmup["load_timeout"]):
             raise RuntimeError(f"server did not become healthy on port {port}")
@@ -175,6 +180,10 @@ def main():
     ap.add_argument("--port-base", type=int, default=8300)
     ap.add_argument("--load-timeout", type=int, default=300)
     ap.add_argument("--arms", default=",".join(ARM_ORDER))
+    ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment for every server run (repeatable), e.g. TOSH_AUTO=dmoe")
+    ap.add_argument("--ngl", default="99",
+                    help="layers on GPU: 99 for dense fits, auto for planned MoE runs")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -190,6 +199,7 @@ def main():
     record = {"protocol": "docs/benchmark-protocol.md", "machine": machine_info(),
               "engine_version": version, "model": model_path, "model_bytes": model_size,
               "max_tokens": args.max_tokens, "ctx": args.ctx, "rounds": args.rounds,
+              "ngl": args.ngl, "extra_env": args.env,
               "prompts": [n for n, _ in PROMPTS], "arms": {a: ARMS[a] for a in arms},
               "runs": []}
 
@@ -205,7 +215,7 @@ def main():
         print(f"[round {round_id}] {arm}: starting server (port {port}) ...", flush=True)
         t0 = time.time()
         results, cmd = run_arm(args.binary, model_path, port, log_path, ARMS[arm],
-                               args.ctx, args.max_tokens, warmup)
+                               args.ctx, args.max_tokens, warmup, args.env, args.ngl)
         pp, ev, to = parse_log(log_path)
         # the warmup request printed its own timing triples first; the measured
         # ones are the last len(results) of each list

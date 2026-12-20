@@ -539,7 +539,7 @@
   "Draft": "Чернетка",
   "Draft acceptance": "Прийняття чернетки",
   "Draft acceptance on the last response": "Прийняття чернетки в останній відповіді",
-  "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence.": "Чернетки з повтореного контексту розмови (редагування коду, цитати): швидше без чергової моделі та без додаткової VRAM. MTP і DFlash мають пріоритет.",
+  "Drafts from repeated context (code edits, quotes); no draft model, no extra VRAM. Measured +21% on a small GPU-resident model, but neutral to slower when experts run on the CPU.": "Чернетки з повтореного контексту (редагування коду, цитати); без чергової моделі та без додаткової VRAM. Виміряно +21% на невеликій моделі, розміщеній у GPU, але нейтрально або повільніше, коли експерти обчислюються на CPU.",
   "Drag the line to compare": "Перетягніть лінію для порівняння",
   "Drawing…": "Малювання…",
   "Drawn by the model · approximate positions": "Намальовано моделлю · приблизні позиції",

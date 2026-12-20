@@ -539,7 +539,7 @@
   "Draft": "草稿",
   "Draft acceptance": "草稿接受率",
   "Draft acceptance on the last response": "上一次回复的草稿接受率",
-  "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence.": "从对话中重复出现的上下文（代码编辑、引用）生成草稿：无需草稿模型、不额外占用显存即可加速。MTP 和 DFlash 优先。",
+  "Drafts from repeated context (code edits, quotes); no draft model, no extra VRAM. Measured +21% on a small GPU-resident model, but neutral to slower when experts run on the CPU.": "从重复上下文（代码编辑、引用）生成草稿；无需草稿模型、不额外占用显存。实测 GPU 驻留小模型 +21%，但专家在 CPU 上计算时中性或更慢。",
   "Drag the line to compare": "拖动分割线进行对比",
   "Drawing…": "正在绘制…",
   "Drawn by the model · approximate positions": "由模型绘制 · 位置为近似值",

@@ -539,7 +539,7 @@
   "Draft": "",
   "Draft acceptance": "",
   "Draft acceptance on the last response": "",
-  "Drafts from the conversation's repeated context (code edits, quotes): faster with no draft model and no extra VRAM. MTP and DFlash take precedence.": "",
+  "Drafts from repeated context (code edits, quotes); no draft model, no extra VRAM. Measured +21% on a small GPU-resident model, but neutral to slower when experts run on the CPU.": "",
   "Drag the line to compare": "",
   "Drawing…": "",
   "Drawn by the model · approximate positions": "",
