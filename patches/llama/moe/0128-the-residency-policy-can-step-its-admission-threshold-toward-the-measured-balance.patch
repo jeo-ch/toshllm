@@ -1,0 +1,109 @@
+--- a/src/llama-tosh-dmoe.cpp
++++ b/src/llama-tosh-dmoe.cpp
+@@ -814,6 +814,19 @@
+     // raw routing counts per (layer, expert), filled only when TOSH_DMOE_TRACE_OUT is
+     // set and dumped at shutdown; the same format seeds the next session (TOSH_DMOE_PROFILE)
+     std::vector<uint64_t> trace;
++
++    // bounded runtime calibration (TOSH_DMOE_CALIB): a windowed look at what the
++    // promotions cost against what the hits they carry save steps the admission
++    // threshold toward the balance. Clamped, capped, and logged; off by default.
++    bool   calib = false;
++    int    calib_window = 256;      // graphs between evaluations
++    long   calib_max = 8;           // changes before the loop freezes
++    float  calib_lo = 1.0f, calib_hi = 5.4f;
++    float  admit_eff = 1.8f;        // the threshold calibration walks
++    long   calib_changes = 0;
++    bool   calib_frozen_logged = false;
++    uint32_t calib_last = 0;
++    uint64_t calib_routed = 0, calib_miss = 0, calib_promos = 0, calib_uploads = 0;
+ 
+     std::vector<std::vector<obs>> ring;
+     std::unique_ptr<std::atomic<uint32_t>[]> head, tail;
+@@ -870,6 +883,7 @@
+         if (ex != nullptr && ex->n_miss.load() > 0) {
+             t_cpu_expert_us = (double) ex->us_job.load()/ex->n_miss.load();
+         }
++        if (calib) return admit_eff;
+         if (admit_fixed > 0) return admit_fixed;
+         // expected reuse must pay the upload: T_upload / (T_cpu - T_gpu). This charges the stage
+         // copy as if it were serial, so it errs strict; the default is a fixed threshold.
+@@ -878,6 +892,45 @@
+         return std::max(1.0, t_up/(t_cpu_expert_us - 7.0));
+     }
+ 
++    // Steps the admission threshold toward the balance between what a promotion costs
++    // and what the hits it carries save. One line per change; clamped to [calib_lo,
++    // calib_hi] and frozen after calib_max changes, so a misread measurement cannot
++    // run away with the session.
++    void calibrate(uint32_t now) {
++        calib_last = now;
++        if (ex == nullptr) return;
++        const uint64_t routed   = ex->n_routed.load();
++        const uint64_t miss     = ex->n_miss.load();
++        const uint64_t routed_d = routed - calib_routed, miss_d = miss - calib_miss;
++        const uint64_t promos_d = promotions - calib_promos;
++        const uint64_t ups_d    = upload_done - calib_uploads;
++        calib_routed = routed; calib_miss = miss; calib_promos = promotions; calib_uploads = upload_done;
++        if (upload_done < 32 || promos_d < 8 || ups_d == 0) return;
++        const uint64_t hits_w = routed_d > miss_d ? routed_d - miss_d : 0;
++        const double t_up = us_upload_gpu/(double) upload_done + us_upload_call/(double) promotions;
++        const double save_per_hit = std::max(t_cpu_expert_us - 7.0, 1.0);
++        const double cost_per_hit = t_up*(double) promos_d/(double) std::max<uint64_t>(hits_w, 1);
++        float next = admit_eff;
++        const char * why = nullptr;
++        if (cost_per_hit < 0.8*save_per_hit) {
++            next = std::max(calib_lo, admit_eff*0.85f);
++            why = "the uploads pay for themselves";
++        } else if (cost_per_hit > 1.25*save_per_hit) {
++            next = std::min(calib_hi, admit_eff*1.15f);
++            why = "churn: the uploads cost more than the hits save";
++        }
++        if (why == nullptr || next == admit_eff) return;
++        fprintf(stderr, "tosh_dmoe: calib: admit %.2f -> %.2f (%s: window %u, %llu hits / %llu promos, %.0f us upload cost per hit vs %.0f us saved per hit)\n",
++                admit_eff, next, why, now, (unsigned long long) hits_w, (unsigned long long) promos_d,
++                cost_per_hit, save_per_hit);
++        admit_eff = next;
++        calib_changes++;
++        if (calib_changes >= calib_max && !calib_frozen_logged) {
++            calib_frozen_logged = true;
++            fprintf(stderr, "tosh_dmoe: calib: frozen after %ld changes at admit %.2f\n", calib_max, admit_eff);
++        }
++    }
++
+     struct exchange { int il, s, e; };
+     std::vector<exchange> exchanges;      // evicted this cycle: their bytes are still in the slot
+     uint64_t exchanged = 0;
+@@ -965,6 +1018,7 @@
+                     now, res, pend, ret, pre, (unsigned long long) promotions, (unsigned long long) evictions,
+                     (unsigned long long) repromotions, (unsigned long long) stale_hits, (unsigned long long) failed);
+         }
++        if (calib && now >= calib_window && now >= calib_last + (uint32_t) calib_window) calibrate(now);
+ 
+         // 1. observations since the last cycle
+         std::vector<std::pair<float, size_t>> cands;
+@@ -1354,6 +1408,10 @@
+         fprintf(stderr, "tosh_dmoe: policy decay %.3f, admit %.2f (measured upload %.1f us wall, %.1f us gpu; cpu expert %.1f us), budget %d/graph, margin %.2f\n",
+                 decay, admit_used, upload_done ? us_upload_wall/upload_done : 0.0, upload_done ? us_upload_gpu/upload_done : 0.0,
+                 t_cpu_expert_us, budget, margin);
++        if (calib) {
++            fprintf(stderr, "tosh_dmoe: calib: %ld changes, admit ended at %.2f (window %d graphs, max %ld, range %.2f-%.2f)\n",
++                    calib_changes, admit_eff, calib_window, calib_max, calib_lo, calib_hi);
++        }
+         fprintf(stderr, "tosh_dmoe: per graph: promotions %.2f, evictions %.2f, MiB promoted %.2f | re-promotions %.1f%% | failed %llu, dropped obs %llu, hits on a changed slot %llu\n",
+                 promotions/g, evictions/g, bytes_promoted/1048576.0/g, promotions ? 100.0*repromotions/promotions : 0.0,
+                 (unsigned long long) failed, (unsigned long long) dropped.load(), (unsigned long long) stale_hits);
+@@ -2128,6 +2186,13 @@
+         // a promotion costs about one reuse of token time, so 1.8 keeps a margin against churn
+         pol->admit_fixed  = envf("TOSH_DMOE_ADMIT", 1.8);
+         pol->margin       = (float) envf("TOSH_DMOE_MARGIN", 0.0);
++        pol->calib        = envf("TOSH_DMOE_CALIB", 0) != 0;
++        pol->calib_window = std::max(32, (int) envf("TOSH_DMOE_CALIB_WINDOW", 256));
++        pol->calib_max    = (long) envf("TOSH_DMOE_CALIB_MAX", 8);
++        pol->admit_eff    = pol->admit_fixed > 0 ? (float) pol->admit_fixed : 1.8f;
++        pol->calib_lo     = (float) envf("TOSH_DMOE_CALIB_LO", 1.0);
++        pol->calib_hi     = (float) envf("TOSH_DMOE_CALIB_HI", 0.0);
++        if (pol->calib_hi <= 0.0f) pol->calib_hi = 3.0f*pol->admit_eff;
+         // 0: no per-graph cap; the stage ring still bounds the uploads in flight
+         pol->budget       = (int) envf("TOSH_DMOE_BUDGET", 0);
+         if (pol->budget <= 0) pol->budget = n_layer*n_expert;

@@ -164,6 +164,11 @@
   classic ncmoe 的可行性也随 free 下降而边缘化。**G5 运行时验证（trace 落盘、播种、命中率
   A/B）顺延至重启恢复工作集后**——协议第 4 条（专用空闲机器）与可复现性要求在此环境下
   无法满足。已交付的 0127 补丁、工具与文档不受影响（编译、93/93 序列、休眠冒烟均已完成）。
+  **（复发记录，12-21 午后）**：重启恢复数小时后工作集再次退化——free 1.37 GiB、
+  `inUseVidMemory` 1.06 GiB（桌面应用）、`orphanedReusableVidMemory` 1.56 GiB；
+  30B DMoE 全候选被拒（private 1.6~2.2 GiB + arena 下限 > free，降 reserve 亦不可行，
+  `PLAN_UNSUPPORTED / NO_SAFE_FALLBACK`）。G1-P2 的 A/B 因此顺延——只有重启能恢复，
+  届时按本协议补交错轮。
 
 ### 2026-12-21 G5 运行时验证——路由轨迹落盘与画像播种（Qwen3-30B-A3B DMoE，机制验证）
 
