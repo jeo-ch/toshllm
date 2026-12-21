@@ -201,7 +201,7 @@
   已重测（重启后）：ctx 2048 + `TOSH_AUTO_MIN_ARENA_MIB=300` 给出 VALID 候选
   （arena 324 MiB / private 1968 MiB），G5 运行时验证已在该载体上完成（见上）。
 
-### G6 输出头/提示缓冲 VRAM 轮用（4GB 卡的 prefill 天花板）
+### G6 输出头/提示缓冲 VRAM 轮用（4GB 卡的 prefill 天花板）——**spike 完成：机制可用但属深水手术，暂缓待 G4 数据**
 
 - **Strata 做法**（`--prefill-head-alias`，opt-in，8GB 卡）：输出头（417MiB）只在生成时需要、
   提示缓冲只在读 prompt 时需要 → 启动时卸头（MTP 草稿行先拷出），头的 VRAM 计入空闲
@@ -215,6 +215,29 @@
 - **预期收益**：若落地，4GB 卡 prefill 大幅提升（Strata 阶梯 ×chunk 扩大）。
 - **风险**：高（复杂度/正确性）；spike 先行避免沉没成本。
 - **验证**：spike 报告（可行性、内存账、回退路径）→ 若立项：chunk 大小 + prefill tg 对照。
+- **Spike 结果（2026-12-21，源码 + 实际加载日志核实，未跑模型）**：
+  - **头的放置（关键事实）**：Qwen3-30B-A3B 为 tied embedding——`qwen3moe.cpp` 的 `output`
+    在 GGUF 无 output.weight 时回退为 token_embd 的 `TENSOR_DUPLICATED` 副本；而 DMoE 实际
+    加载日志（30B ctx 2048）显示 `offloading output layer to GPU`，**CPU 缓冲 16906.92 MiB
+    （专家库 + 输入嵌入）/ MTL0_Private 缓冲 784.42 MiB（注意力 + 稠密 + 输出头）**——
+    头是 GPU 上可分离的一份副本（Q4_K 151936×2048 ≈ 176 MiB），输入嵌入在 host。
+    **结论：Strata 的卸头机制在本模型上机械可行**（头独立可卸；PCIe 3.0 读回 ≈ 13~20 ms，
+    与 Strata 中位 20 ms 同量级；输入嵌入在 host 不受影响）。
+  - **chunk 阶梯已存在**：`tosh-plan.cpp` 的 `pick_ub`（512→1024→2048）已按"prefill 收益
+    vs arena 损失（至多 bank/arena 的一成）"权衡；本配置选 512（更大 chunk 超出 arena 预算）。
+    `high` 门（n_used/n_expert > 1/16）使本模型（8/128 = 恰 1/16，非严格大于）永不选 2048。
+    Strata 的"prefill ∝ chunk"洞见已在计划器内、且已按 arena 代价正确门控。
+  - **手术代价（证实深水预判）**：头在模型缓冲（MTL0_Private）内—— freeing 需把头拆成
+    专用缓冲（模型加载路径改动）；图在每次算 logits 时引用 model.output——需要头状态机
+    （卸出 → 首批 logits 前读回）+ 条件建图；arena 在加载期定尺（"卡上剩余"）——头必须在
+    定尺前缺席或先释放才能把收益让给 arena（计划器集成）；MTP 交互（0064 已压力降头，
+    Strata 需"草稿行先拷出"）。生成起点 +15~20 ms 读回（128+ token 生成可忽略）。
+  - **收益估算**：+176 MiB 给 arena（现 300~800 MiB → +22~58%；每槽专家 ≈ 2.7~5.3 MiB →
+    +33~65 槽 ≈ Q=8 下 +0.7~1.4 槽/层，+9~17% 容量）→ 命中率小幅上升；或给 KV。中等偏小、
+    真实，且本卡 arena 确是约束。
+  - **裁定：暂缓立项**。机制可用（非死路），但深水手术 + 中等收益；**等 G4 门槛数据**——
+    若路由偏置把命中率推高，arena 边际价值下降（每槽 miss 更少）；若偏置中性/负面，
+    arena 扩大更有吸引力。G4 后复议，与 deep-dive"先评估后立项"一致。
 
 ### G7 基准协议硬化（零风险，其他一切的地基）
 
@@ -255,6 +278,7 @@ G7 基准协议（立即，纸面规则）                        [已交付 eab
  → G4 驻留偏置路由（仅当质量 harness 就绪；opt-in + 质检门）
                                                       [补丁 0129 + harness 已交付；运行时门槛待稳定显存]
  → G6 头/缓冲轮用 spike（4GB 卡 prefill，深水区，先评估后立项）
+                                                      [spike 完成：机制可用但深水手术，暂缓待 G4 数据]
 ```
 
 每项完成都按 Strata 文化记录：硬件、版本、运行次数、中位数/区间、未测内容——
