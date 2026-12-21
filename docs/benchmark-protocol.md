@@ -129,3 +129,24 @@
 - **未测**：DMoE 栈（本机该组合不可行）；MTP（无兼容草稿头）；磁盘专家模式与 read_ahead
   （classic 模式无磁盘专家，G3 实测顺延——需要触发磁盘模式的配置，如 48GB Q6_K_XL 或更小
   host 预算）；温度 >0；MTP 模型上的 ngram/MTP 相对值。
+
+### 2026-12-21 48GB Q6_K_XL 磁盘专家模式轮——可行性裁定（未执行，dry-run 证据）
+
+- **五要素**：iMac20,1 + RX 570 4GB（gfx803 wave64），macOS 15.8.4；引擎 = 309dc3403 + 92 补丁；
+  模型 = Qwen4-35B-A3B UD-Q6_K_XL（48.6GiB，2 分片，/Volumes/cs，146MB/s）；
+  MTP 头 = mtp-Qwen4-35B-A3B-Q8_0（1.9GiB，存在但随模型不可行而搁置）；
+  探测方式 = `TOSH_AUTO_DRY_RUN=exit`（只算计划、不加载模型）。
+- **裁定证据**：
+  - `TOSH_AUTO=dmoe` + `TOSH_AUTO_DISK_EXPERTS=1`（ctx 4096/2048）：**全部候选被拒**——
+    dmoe 私有显存需求 4981 MiB（arena 0 < 有效下限 788）、full_gpu 28485 MiB、legacy "does not fit"；
+    `required_vram 5.26 GiB vs 卡总容量 3.82 GiB`。
+  - `TOSH_AUTO=1`（计划器自选）：PLAN_UNSUPPORTED / NO_SAFE_FALLBACK。
+  - **结论：RX 570 4GB 无法以任何 ToshLLM 模式运行该模型**。DMoE 的私有显存需求
+    （注意力/稠密权重 + KV + 计算缓冲 + arena 下限）超过整卡容量；磁盘专家模式以 DMoE
+    为前提 → **G3 read_ahead 与 DMoE 有界缓存形态的实测需要 ≥8GB 显存的卡**
+    （Strata 自己的支持底线也是 6GiB 起）。MTP 臂同理搁置（头与 35B 配对，30B 无兼容头）。
+- **瞬态发现（影响一切复测）**：测量时 Parallels 虚拟机在跑（29.2GB RSS + GPU 占用），
+  可用显存从 3.14GiB（12-19）跌至 0.77GiB（12-21），**连昨天可行的 30B classic 配置
+  当时也被计划拒绝**。30B 级复测前需先关闭虚拟机。
+- **未测**：48GB 全部项目；G3 read_ahead；MTP 相对值；DMoE 有界缓存形态。
+  这些项的硬件前提已写入 deep-dive 文档（G3/G6 节）。
