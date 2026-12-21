@@ -251,3 +251,44 @@
   记录每轮实际的槽/层数，臂间槽位不一致的轮次只能作废（本轮 r3 即此例）。
 - **未测**：冻结行为（未触顶，8 次上限未观测到）；prefill 主导负载的 pp 效应（pp 数据在
   案但 r3 受环境漂移污染）；其他模型/负载；稳定计划下的第三个干净对（可复跑补充）。
+
+### 2026-12-21 G4 路由偏置——机制证明 + 速度 A/B（30B DMoE，+49.7% decode）；质量门槛延后
+
+- **五要素**：iMac20,1（i5-10500，64GB）+ RX 570 4GB（gfx803 wave64），macOS 15.8.4，
+  **重启后约 1 小时**（干净显存 ~3.0~3.3 GiB，负载 ~2，无驻留进程）；引擎 = 309dc3403 + 95 补丁
+  （含 0129），`build-static/bin/llama-server`；参数 = ctx 2048、`TOSH_AUTO=dmoe`、
+  `TOSH_AUTO_MIN_ARENA_MIB=300`、reserve 128（`GGML_METAL_VRAM_RESERVE_MB=128`
+  `TOSH_AUTO_MIN_RESERVE_MIB=96` `TOSH_AUTO_RESERVE_MIB=128`，作稳定余量；默认 512 经探测亦 VALID）、
+  `GGML_SCHED_PREFETCH_EXPERTS=1`、`GGML_CPU_NO_REPACK=1`、temp 0；
+  轮次 = 速度 A/B 为 3 对交错（ref→bias），每轮全新服务器；机制冒烟 1 对；
+  负载 = 速度 A/B 用 4 条固定 prompt（rewrite_a/rewrite_b/prose/code）× 128 tok；
+  工具 = 内联 Python（引擎日志 `print_timing` 为计时源）。
+- **机制（冒烟，n=1，`TOSH_DMOE_STATS=1` 退出报告）**：命中率 **30.95% → 82.41%**；
+  host 作业 34727 → 8849（÷4）；驻留槽 348/384 → 384/384（满）；uses/promotion 5.4 → 90.9。
+  路由偏置（top-k 前给常驻专家的 gate 概率加 prior 质量）按设计工作。
+- **速度 A/B（协议级，3 对交错，引擎日志 tg 中位）**：
+
+  | 轮 | ref（t/s） | bias（t/s） |
+  |---|---|---|
+  | r1 | 16.09 | 24.08 |
+  | r2 | 15.35 | 23.10 |
+  | r3 | 16.30 | 24.80 |
+  | 中位 | **16.09** | **24.08（+49.7%）** |
+
+  bias 三轮全胜、无重叠。pp（n=1 冒烟，仅供参考）：87.87 → 138.38 t/s（+57%）。
+  host 专家计算是瓶颈，命中 31%→82% 直接兑换成 decode +49.7%。
+- **质量门槛延后（非跳过）**：测试模型是 Qwen3-30B-A3B-**Thinking**-2507——强制思考；
+  `enable_thinking=false`（template kwarg）、`--reasoning off`、`--reasoning-budget 0`
+  三种关闭方式全部无效（推理涌进内容、答案截断、finish=length）。DMoE 速度 × 思考
+  （每题 token ×5-10）→ 有意义样本（每套件 ≥50 题，Strata 规模）需 **>4 小时/臂**，超出干净窗口；
+  本地无非思考 30B 变体。**补丁保持 opt-in 默认关**（`TOSH_DMOE_ROUTE_PRIOR=0`，安全），
+  门槛待非思考变体（Instruct-2507）或更快机器时补跑——harness（`scripts/quality-gate.py`，
+  已 2B 冒烟全绿）与补丁 0129 均已就绪。
+- **更正（重要）**：本日下午一度判断"GPU 工作集再次退化、DMoE 计划被拒"——实为冒烟脚本的
+  **zsh 词分裂 bug**（`env $BASE $extra` 未分裂 → 整个 BASE 串当成单个畸形变量 →
+  `TOSH_AUTO_MIN_ARENA_MIB=300` 等全部未达服务器 → arena 下限回到模型推导值 1046 →
+  required 虚高 → `NO_SAFE_FALLBACK`）。正确 env（探测/Python harness）下计划稳定 VALID，
+  重启后环境干净。**教训**：shell 冒烟脚本传 env 必须用 Python subprocess 的 env dict 或
+  zsh `${=VAR}` 显式分裂；"环境退化"结论须用正确传参的探测复核（本次即如此翻案）。
+- **未测**：质量门槛（延后，见上）；其他 prior 值（仅 0.05）；其他模型/负载；偏置下长会话
+  稳定性；pp 的协议级 A/B（仅 n=1 冒烟）；reserve 512 下的实际加载运行（仅探测 VALID）。

@@ -26,6 +26,14 @@ exact McNemar test on the discordant questions.
         --env TOSH_AUTO=dmoe --env TOSH_AUTO_MIN_ARENA_MIB=300
     python3 scripts/quality-gate.py score --dir /tmp/qg
 
+Thinking models: if the model thinks by default, its reasoning can consume the
+whole max_tokens budget and every answer comes back empty (finish_reason
+"length", content ""). `--chat-template-kwarg enable_thinking=false` works on
+templates that honor it, but Qwen3-30B-A3B-Thinking-2507 ignores it and the
+server's `--reasoning off` / `--reasoning-budget 0` as well — for that model the
+gate must budget thinking tokens (slow on a small card) or use a non-thinking
+variant. The mode is part of the record.
+
 The run phase writes per-question JSON lines (id, suite, config, correct,
 tokens, seconds, finish_reason, content); the score phase turns them into the
 Strata-style table plus per-question.csv.
@@ -221,9 +229,11 @@ def first_diff(a, b):
 
 # ---------- running ----------
 
-def chat(port, prompt, max_tokens, timeout=900):
+def chat(port, prompt, max_tokens, timeout=900, extra=None):
     body = {"messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": max_tokens, "stream": False}
+    if extra:
+        body.update(extra)
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
                                  data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -245,7 +255,7 @@ def wait_health(port, timeout):
     return False
 
 
-def run_config(name, env, tasks, binary, model, port, out_path, load_timeout, ctx):
+def run_config(name, env, tasks, binary, model, port, out_path, load_timeout, ctx, tpl_kwargs):
     log_path = f"/tmp/quality-gate-{name}.log"
     stderr_path = f"/tmp/quality-gate-{name}.stderr"
     cmd = [binary, "-m", model, "-ngl", "auto", "-c", str(ctx),
@@ -262,7 +272,7 @@ def run_config(name, env, tasks, binary, model, port, out_path, load_timeout, ct
             print(f"[{name}] healthy after {round(time.time() - t0, 1)}s", flush=True)
             for i, task in enumerate(tasks):
                 try:
-                    resp, wall = chat(port, task["question"], MAX_TOKENS[task["suite"]])
+                    resp, wall = chat(port, task["question"], MAX_TOKENS[task["suite"]], extra=tpl_kwargs)
                     content = resp["choices"][0]["message"]["content"]
                     finish = resp["choices"][0].get("finish_reason")
                     tokens = resp.get("usage", {}).get("completion_tokens")
@@ -308,6 +318,15 @@ def cmd_run(args):
     for item in args.env:
         k, v = item.split("=", 1)
         base[k] = v
+    # chat template kwargs (e.g. enable_thinking=false for hybrid thinking models, whose
+    # reasoning otherwise consumes the whole max_tokens budget and every answer comes back empty)
+    tpl = {}
+    for item in args.chat_template_kwarg:
+        k, v = item.split("=", 1)
+        try:
+            tpl[k] = json.loads(v)
+        except json.JSONDecodeError:
+            tpl[k] = v
     port = args.port
     for name in args.config:
         env = dict(base)
@@ -315,7 +334,7 @@ def cmd_run(args):
             k, v = item.split("=", 1)
             env[k] = v
         run_config(name, env, tasks, binary, model, port, out_path,
-                   args.load_timeout, args.ctx)
+                   args.load_timeout, args.ctx, tpl)
         port += 1
 
 
@@ -409,6 +428,9 @@ def main():
     p.add_argument("--config", action="append", required=True, help="config name, repeatable")
     p.add_argument("--config-env", action="append", default=[], metavar="NAME KEY=VALUE")
     p.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+    p.add_argument("--chat-template-kwarg", action="append", default=[], metavar="KEY=VALUE",
+                   help="passed through as chat_template_kwargs; values parse as JSON when possible "
+                        "(e.g. enable_thinking=false for hybrid thinking models)")
     p.add_argument("--port", type=int, default=8530)
     p.add_argument("--ctx", type=int, default=2048)
     p.add_argument("--limit", type=int, default=0, help="first N of each suite (0 = all in tasks.jsonl)")
