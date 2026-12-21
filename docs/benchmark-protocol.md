@@ -150,3 +150,8 @@
   当时也被计划拒绝**。30B 级复测前需先关闭虚拟机。
 - **未测**：48GB 全部项目；G3 read_ahead；MTP 相对值；DMoE 有界缓存形态。
   这些项的硬件前提已写入 deep-dive 文档（G3/G6 节）。
+- **修正（2026-12-21 晚些时候）**：上条"手动 `TOSH_DMOE_MIN_ARENA_MIB=600/400` 无法压低该下限"
+  用错了变量——`TOSH_DMOE_MIN_ARENA_MIB` 是计划的**输出**；真正的输入是
+  **`TOSH_AUTO_MIN_ARENA_MIB`**（`tosh-plan.cpp`：`min_arena = max(256, env, 模型推导默认)`）。
+  压低该输入后 30B 的 DMoE 可行性（ctx 2048 使 KV 减半、arena 需求下降）待干净显存下重测；
+  48GB 模型的裁定不受影响（其 DMoE 私有需求 4.98GiB > 整卡 3.82GiB，与 arena 下限无关）。

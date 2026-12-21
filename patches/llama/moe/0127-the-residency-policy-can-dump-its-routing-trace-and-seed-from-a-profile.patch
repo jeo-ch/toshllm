@@ -1,0 +1,140 @@
+--- a/src/llama-tosh-dmoe.cpp
++++ b/src/llama-tosh-dmoe.cpp
+@@ -811,6 +811,9 @@
+     std::vector<int>      pending_slots;   // l*Q + s
+     std::vector<int>      retiring_slots;
+     std::vector<float>    pow_decay;
++    // raw routing counts per (layer, expert), filled only when TOSH_DMOE_TRACE_OUT is
++    // set and dumped at shutdown; the same format seeds the next session (TOSH_DMOE_PROFILE)
++    std::vector<uint64_t> trace;
+ 
+     std::vector<std::vector<obs>> ring;
+     std::unique_ptr<std::atomic<uint32_t>[]> head, tail;
+@@ -972,6 +975,7 @@
+             for (; t != h; ++t) {
+                 const obs & o = ring[il][t & (ring_size - 1)];
+                 const size_t key = (size_t) il*n_expert + o.e;
++                if (!trace.empty()) trace[key]++;
+                 if (warm_prefill || !o.multi) {
+                     score[key] = decayed(key, o.tick) + 1.0f;
+                     last_tick[key] = o.tick;
+@@ -1003,7 +1007,10 @@
+             if ((int) chunk_freq.size() != n_layer*n_expert) chunk_freq.assign((size_t) n_layer*n_expert, 0.0f);
+             for (int e = 0; e < n_expert; ++e) chunk_freq[(size_t) rec->il*n_expert + e] *= 0.5f;
+             for (int i = 0; i < rec->n_used*T; ++i) {
+-                if (ids[i] >= 0 && ids[i] < n_expert) chunk_freq[(size_t) rec->il*n_expert + ids[i]] += 1.0f;
++                if (ids[i] >= 0 && ids[i] < n_expert) {
++                    chunk_freq[(size_t) rec->il*n_expert + ids[i]] += 1.0f;
++                    if (!trace.empty()) trace[(size_t) rec->il*n_expert + ids[i]]++;
++                }
+             }
+             if (warm_prefill && tok_decay > 0.0f) {
+                 // decode follows the end of the prompt: age the layer by T tokens, then weight each
+@@ -1381,7 +1388,33 @@
+         if (verify_every > 0) {
+             fprintf(stderr, "tosh_dmoe: verified %llu promoted slots against the host bank, %llu mismatched\n",
+                     (unsigned long long) verified, (unsigned long long) verify_bad);
++        }
++    }
++
++    // Writes the routing trace in the plain format TOSH_DMOE_PROFILE reads back: a header
++    // line, then one line per layer with its n_expert counts. Called from the shutdown,
++    // after this thread is joined, so the counts are quiescent.
++    void dump_trace(const char * path) {
++        if (trace.empty()) {
++            return;
++        }
++        FILE * fp = fopen(path, "w");
++        if (fp == nullptr) {
++            fprintf(stderr, "tosh_dmoe: cannot write the routing trace to %s\n", path);
++            return;
+         }
++        uint64_t total = 0;
++        for (const uint64_t c : trace) total += c;
++        fprintf(fp, "tosh-dmoe-trace 1 %d %d %llu\n", n_layer, n_expert, (unsigned long long) total);
++        for (int il = 0; il < n_layer; ++il) {
++            for (int e = 0; e < n_expert; ++e) {
++                fprintf(fp, "%llu%c", (unsigned long long) trace[(size_t) il*n_expert + e],
++                        e + 1 < n_expert ? ' ' : '\n');
++            }
++        }
++        fclose(fp);
++        fprintf(stderr, "tosh_dmoe: routing trace of %llu routings (dropped %llu) written to %s\n",
++                (unsigned long long) total, (unsigned long long) dropped.load(), path);
+     }
+ };
+ 
+@@ -1494,6 +1527,45 @@
+         plan->slot_of = g_fixed_slots[r.il].data();
+     }
+     return true;
++}
++
++// Seeds the LFU scores from a previously dumped trace so the first session starts warm
++// instead of learning from zero. The counts share the live scores' units (+1 per routing)
++// and decay with the same per-graph decay: they warm the opening window and yield to
++// observed routing after that. A trace of a different model or shape is refused with a
++// warning, never silently misapplied.
++static void seed_from_profile(policy & pol, const char * path, size_t nk) {
++    FILE * fp = fopen(path, "r");
++    if (fp == nullptr) {
++        LLAMA_LOG_WARN("%s: TOSH_DMOE_PROFILE=%s could not be opened, starting cold\n", __func__, path);
++        return;
++    }
++    char magic[64] = {0};
++    int version = 0, n_layer = 0, n_expert = 0;
++    unsigned long long total = 0;
++    if (fscanf(fp, "%63s %d %d %d %llu", magic, &version, &n_layer, &n_expert, &total) != 5
++        || strcmp(magic, "tosh-dmoe-trace") != 0 || version != 1
++        || n_layer != pol.n_layer || n_expert != pol.n_expert
++        || (size_t) n_layer*(size_t) n_expert != nk) {
++        LLAMA_LOG_WARN("%s: TOSH_DMOE_PROFILE=%s is not a trace of this shape (found %s v%d %dx%d, need %dx%d), starting cold\n",
++                __func__, path, magic, version, n_layer, n_expert, pol.n_layer, pol.n_expert);
++        fclose(fp);
++        return;
++    }
++    size_t seeded = 0;
++    for (size_t k = 0; k < nk; ++k) {
++        unsigned long long c = 0;
++        if (fscanf(fp, "%llu", &c) != 1) {
++            break;
++        }
++        if (c > 0) {
++            pol.score[k] = (float) c;
++            seeded++;
++        }
++    }
++    fclose(fp);
++    LLAMA_LOG_INFO("%s: seeded residency scores from %s (%llu routings, %zu experts with heat)\n",
++            __func__, path, total, seeded);
+ }
+ 
+ static void dmoe_report_at_exit() {
+@@ -1571,6 +1643,13 @@
+         g_policy->stop = true;
+         g_policy->th.join();
+     }
++    // the policy thread is joined, so the trace is quiescent; dumping from the atexit
++    // report instead could race a thread the abnormal paths never stopped
++    if (g_policy != nullptr) {
++        if (const char * t = getenv("TOSH_DMOE_TRACE_OUT"); t != nullptr && *t != '\0') {
++            g_policy->dump_trace(t);
++        }
++    }
+     if (g_exec != nullptr) {
+         g_exec->stop = true;
+         // idle workers sleep until the executor turns active: wake them to see the stop
+@@ -2083,6 +2162,13 @@
+         pol->slots.resize((size_t) n_layer*quota);
+         pol->pow_decay.resize(1 << 16);
+         for (size_t i = 0; i < pol->pow_decay.size(); ++i) pol->pow_decay[i] = powf(pol->decay, (float) i);
++        if (const char * trace_out = getenv("TOSH_DMOE_TRACE_OUT"); trace_out != nullptr && *trace_out != '\0') {
++            pol->trace.assign(nk, 0);
++            LLAMA_LOG_INFO("%s: routing trace on, written to %s at shutdown\n", __func__, trace_out);
++        }
++        if (const char * prof = getenv("TOSH_DMOE_PROFILE"); prof != nullptr && *prof != '\0') {
++            seed_from_profile(*pol, prof, nk);
++        }
+         pol->ring.assign(n_layer, std::vector<policy::obs>(policy::ring_size));
+         pol->head.reset(new std::atomic<uint32_t>[n_layer]());
+         pol->tail.reset(new std::atomic<uint32_t>[n_layer]());

@@ -133,21 +133,29 @@
 - **修改范围**：router 补丁 + 设置行 + 质检脚本。
 - **验证**：Strata 式任务套件 + KL 对照 + tg A/B。
 
-### G5 专家热度画像 + 用户轨迹重排
+### G5 专家热度画像 + 用户轨迹重排——**阶段一已交付（2026-12-21，补丁 0127）**
 
 - **Strata 做法**：随发布携带按模型排序的专家画像（`make_profile.py` 从 `--dump-routing trace.bin`
   生成；`--expert-profile fixed ranked`；用户轨迹 `--reorder` 优先）。其 AMD 实测配置干脆
   **关自适应层**（`--adapt-every 0 --pcie-frac 0`）用固定排序画像 + resident CPU experts——
   说明某些配置下静态画像不输自适应层。
-- **ToshLLM 现状**：驻留每会话**冷启动**（LFU 现学）；STATS 计数器已有（上传量/驻留率/稀有度），
-  但没有"导出路由轨迹→生成画像→播种驻留"的链路。
-- **建议**：(a) 引擎加路由轨迹导出（STATS 基础设施上扩展）；(b) 工具脚本用本项目自己的基准
-  prompt 集为热门 MoE（Qwen3-30B-A3B、Qwen4-35B 等）生成排序画像；(c) 应用侧用画像播种
-  初始驻留（首turn 命中率↑）。
-- **预期收益**：首 turn TTFT 与初期命中率改善；小卡稳态可能 +数个百分点（Strata AMD 配置佐证）。
-- **风险**：低-中（数据工件 + 工具，不动内核热路径）。
-- **修改范围**：DMoE 统计导出 + 新脚本 + 应用播种逻辑。
-- **验证**：首 turn 命中率/TTFT A/B；画像 vs 冷启动的稳态对照。
+- **阶段一落地**（全部 env 门控，默认关 = 零行为变化）：
+  - **引擎**（补丁 0127，`llama-tosh-dmoe.cpp`）：`TOSH_DMOE_TRACE_OUT=<path>` 在驻留策略
+    关闭时把路由轨迹落盘（decode 环 + prefill 记录环两路计数，含 dropped 诚实计数）；
+    `TOSH_DMOE_PROFILE=<path>` 启动时用既有轨迹播种 LFU 分数（与在线分数同单位 +1/路由，
+    同 0.98/图衰减——暖 opening window 后让位给实测；形状不符的画像拒绝并告警，绝不静默错配）。
+    格式：头行 `tosh-dmoe-trace 1 <layers> <experts> <total>` + 每层一行计数（纯文本，免 JSON 依赖）。
+  - **工具**（`scripts/expert-profile.py`）：`merge`（多轨迹合并成画像，形状校验）+ `rank`
+    （每层热度排行）。合成数据 roundtrip 校验过合并总数精确（抓出过别名的双重计数 bug）。
+  - **验证状态**：编译干净、93/93 补丁序列 dry-run 逐字节一致、env 齐备的 CPU-only 启动/关闭
+    冒烟全绿（DMoE 关时无 trace 文件 = 正确休眠）。**运行时验证（trace 落盘、播种生效、
+    命中率 A/B）需要 DMoE 可行的配置**——见下方硬件前提与 12-21 协议文档的 arena 下限修正。
+- **阶段二待办**：应用接线（画像文件约定 + env 传递 + 设置项）；用本项目基准 prompt 集为
+  热门 MoE 生成出厂画像；收益实测（首 turn 命中率/TTFT A/B）。
+- ** arena 下限修正（2026-12-21）**：计划器的"有效下限"输入是 **`TOSH_AUTO_MIN_ARENA_MIB`**
+  （`max(256, env, 模型推导默认)`），不是 `TOSH_DMOE_MIN_ARENA_MIB`（那是计划的输出）。
+  此前"手动下限压不动"的探测用错了变量。30B 的推导下限 1046 MiB 可由该输入压低——
+  **关 Parallels 后 30B ctx-2048 + 低下限的 DMoE 可行性需重测**，那将是 G5 运行时验证的载体。
 
 ### G6 输出头/提示缓冲 VRAM 轮用（4GB 卡的 prefill 天花板）
 
