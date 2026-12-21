@@ -138,7 +138,7 @@
   ToshLLM 模式都跑不了该模型**。G3 实测与 DMoE 有界缓存验证需要 ≥8GB 显存的卡；
   在 4GB 卡上本项目的现实形态就是 classic ncmoe（应用对 30B 的现有选择）。
 
-### G4 驻留偏置路由（ROUTE_PRIOR 家族——高收益高风险，最后做）
+### G4 驻留偏置路由（ROUTE_PRIOR 家族——高收益高风险，最后做）——**补丁 0129 + 质量 harness 已交付；运行时门槛待稳定显存**
 
 - **Strata 做法与教训**（完整弧线，值得全文照抄其诚实）：`ROUTE_PRIOR=1.5` 让 router 偏向已在
   卡上的专家：RTX 3060 12GB IQ3_XXS 故事 **+15%**、代码 **+37%** decode；**但**长 agent 会话
@@ -151,6 +151,26 @@
 - **风险**：高（质量回归是实测过的）；必须 opt-in + 质检门。
 - **修改范围**：router 补丁 + 设置行 + 质检脚本。
 - **验证**：Strata 式任务套件 + KL 对照 + tg A/B。
+- **交付状态（2026-12-21）**：
+  - **质量 harness**（`scripts/quality-gate.py`，Strata bench-results 格式）：HumanEval
+    （沙箱 `python3 -I` + 10s 超时跑题目测试）+ GSM8K（`random.Random(0)` 采样，末行
+    `ANSWER:` 数值相等）+ TruthfulQA-MC（1 正确 + 3 错误选项、seed 42 洗牌、字母相等）——
+    MMLU-Pro 在本网络不可得（HF 被墙、其 GitHub repo 404），以 TruthfulQA-MC 顶替并入档。
+    prep/run/score 三段：tasks.jsonl（带 SHA-256）、每配置全新服务器、per-question
+    JSONL + CSV、discordant 题上的精确 McNemar、top-1 一致率。2B 冒烟全绿（三个评分器、
+    McNemar、一致率路径全过；同配置两轮 6/6 逐字节一致）。KL 对照需引擎侧 logits dump，
+    列为后续项——v1 门槛 = 任务通过率 + top-1 一致率（决策相关的两个信号）。
+  - **引擎补丁 0129**（`TOSH_DMOE_ROUTE_PRIOR`，opt-in，默认 0 = 关）：top-k 前给常驻
+    专家的 gate 概率加 prior 质量（新 op `GGML_OP_TOSH_DMOE_ROUTE_BIAS`，Metal kernel 读
+    该图提交时钉住的版本表——与其余 DMoE 读同一 pre-pass 钉版），权重仍取自无偏置的
+    probs，MTP/dflash 预选路径不受影响（那里没有选择步骤）。
+    验证：编译干净；95/95 序列 dry-run + 13 个触及文件逐字节复现；kernel 过 `metal -O3`，
+    预编译 fingerprint 已刷新（快速启动恢复）。
+  - **运行时门槛顺延（非跳过）**：GPU 工作集今日午后再次退化——free 3.64→2.11 GiB
+    （约 40 分钟，无驻留进程）；ref/bias 两个冒烟臂均被计划器拒绝（required + reserve
+    3.0 GiB > available 2.5~2.7 GiB）。与 12-21 退化记录同一失效模式，复发更快
+    （重启后约 2.5 小时）。机制证明（prior→命中率上升）与正式质量门槛（ref vs prior，
+    30B DMoE，每套件 25 题 + McNemar）待环境稳定后执行——harness 与补丁已就绪。
 
 ### G5 专家热度画像 + 用户轨迹重排——**阶段一已交付并完成运行时验证（2026-12-21，补丁 0127）**
 
@@ -233,6 +253,7 @@ G7 基准协议（立即，纸面规则）                        [已交付 eab
  → G1 阶段二 运行时闭环精化（引擎，最大收益，需 G7 协议护航）
                                                       [补丁 0128 + A/B 已交付：负结果，维持默认关]
  → G4 驻留偏置路由（仅当质量 harness 就绪；opt-in + 质检门）
+                                                      [补丁 0129 + harness 已交付；运行时门槛待稳定显存]
  → G6 头/缓冲轮用 spike（4GB 卡 prefill，深水区，先评估后立项）
 ```
 

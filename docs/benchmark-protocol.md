@@ -169,6 +169,12 @@
   30B DMoE 全候选被拒（private 1.6~2.2 GiB + arena 下限 > free，降 reserve 亦不可行，
   `PLAN_UNSUPPORTED / NO_SAFE_FALLBACK`）。G1-P2 的 A/B 因此顺延——只有重启能恢复，
   届时按本协议补交错轮。
+  **（第二次复发，12-21 傍晚，重启后约 2.5 小时）**：G1-P2 A/B 完成后的干净窗口
+  （free 3.64 GiB）在约 40 分钟内滑落到 2.11 GiB（无驻留服务器，`inUseVidMemory`
+  1.25→1.34 GiB 缓涨）；30B DMoE ref/bias 冒烟双臂被拒（required + reserve ≈ 3.0 GiB >
+  available 2.5~2.7 GiB）。G4 的运行时门槛（机制证明 + 质量 harness 对照）因此顺延；
+  补丁 0129 与 harness 的构建级验证不受影响。复发间隔在缩短（数小时 → 约 2.5 小时），
+  提示驱动级泄漏在累积——后续 DMoE 轮次前应即时探测 free 并在轮次中记录。
 
 ### 2026-12-21 G5 运行时验证——路由轨迹落盘与画像播种（Qwen3-30B-A3B DMoE，机制验证）
 

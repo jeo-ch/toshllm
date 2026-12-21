@@ -1,0 +1,280 @@
+--- a/tosh-moe/tosh-dmoe.h
++++ b/tosh-moe/tosh-dmoe.h
+@@ -117,6 +117,9 @@
+ int32_t * tosh_dmoe_tables(size_t * bytes, int * n_layers, int * n_expert);
+ void      tosh_dmoe_publish_version(int version);
+ int       tosh_dmoe_published_version(void);
++// TOSH_DMOE_ROUTE_PRIOR: probability mass added to a resident expert's gate probability
++// before the top-k, so near-ties go to experts the GPU already holds. 0 = off.
++float     tosh_dmoe_route_prior(void);
+ 
+ // Graphs are counted as they are submitted. The completed count grows at every synchronize,
+ // which waits for every graph submitted before it; submissions and synchronizes come from one
+--- a/tosh-moe/tosh-dmoe.cpp
++++ b/tosh-moe/tosh-dmoe.cpp
+@@ -108,6 +108,11 @@
+ void tosh_dmoe_publish_version(int version) { g_version.store(version, std::memory_order_release); }
+ int  tosh_dmoe_published_version(void)      { return g_version.load(std::memory_order_acquire); }
+ 
++float tosh_dmoe_route_prior(void) {
++    static const float prior = getenv("TOSH_DMOE_ROUTE_PRIOR") ? (float) atof(getenv("TOSH_DMOE_ROUTE_PRIOR")) : 0.0f;
++    return prior;
++}
++
+ uint64_t tosh_dmoe_tick_next(void) { return g_tick.fetch_add(1) + 1; }
+ static std::atomic<bool> g_wide{false};
+ void tosh_dmoe_note_wide(bool wide) { g_wide.store(wide); }
+--- a/src/llama-tosh-dmoe.h
++++ b/src/llama-tosh-dmoe.h
+@@ -53,3 +53,7 @@
+ 
+ // The mixed-execution state for layer `il`, whose gate bank is `gate_exps`, or null.
+ const llama_tosh_dmoe_layer * llama_tosh_dmoe_layer_of(const ggml_tensor * gate_exps, int il);
++
++// TOSH_DMOE_ROUTE_PRIOR: probability mass added to a resident expert's gate probability before
++// the top-k, so near-ties go to experts the GPU already holds. 0 = off (the default).
++float llama_tosh_dmoe_route_prior();
+--- a/src/llama-tosh-dmoe.cpp
++++ b/src/llama-tosh-dmoe.cpp
+@@ -49,6 +49,8 @@
+     const auto it = g_layers.find(il);
+     return it == g_layers.end() ? nullptr : &it->second;
+ }
++
++float llama_tosh_dmoe_route_prior() { return tosh_dmoe_route_prior(); }
+ 
+ #ifndef TOSH_ENABLE_DYNAMIC_MOE
+ 
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -450,6 +450,7 @@
+         GGML_OP_TOSH_DMOE_PUBLISH,
+         GGML_OP_TOSH_DMOE_JOIN,
+         GGML_OP_TOSH_DMOE_OBSERVE,
++        GGML_OP_TOSH_DMOE_ROUTE_BIAS,
+ 
+         GGML_OP_COUNT_EQUAL_MASKED,
+         GGML_OP_CROSS_ENTROPY_ROWS,
+@@ -1406,6 +1407,13 @@
+     GGML_API struct ggml_tensor * ggml_tosh_dmoe_observe(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * ids,        // [n_expert_used, n_tokens] i32
++            int                   il);
++
++    // adds the residency prior to a layer's gate probabilities before the top-k: resident experts
++    // gain the prior mass, so near-ties go to the experts the GPU already holds. TOSH_DMOE_ROUTE_PRIOR.
++    GGML_API struct ggml_tensor * ggml_tosh_dmoe_route_bias(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * probs,      // [n_expert, n_tokens] f32
+             int                   il);
+ 
+     // an id of -1 skips the slot and zeroes the matching row of the result
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1178,6 +1178,7 @@
+     "TOSH_DMOE_PUBLISH",
+     "TOSH_DMOE_JOIN",
+     "TOSH_DMOE_OBSERVE",
++    "TOSH_DMOE_ROUTE_BIAS",
+ 
+     "COUNT_EQUAL_MASKED",
+     "CROSS_ENTROPY_ROWS",
+@@ -1186,7 +1187,7 @@
+     "GATED_DELTA_NET_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1305,6 +1306,7 @@
+     "dmoe_publish(x)",
+     "dmoe_join(x)",
+     "dmoe_observe(x)",
++    "dmoe_route_bias(x)",
+ 
+     "count_equal_masked(x)",
+     "cross_entropy_rows(x,y)",
+@@ -1313,7 +1315,7 @@
+     "gated_delta_net_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -3663,6 +3665,22 @@
+ 
+     result->op     = GGML_OP_TOSH_DMOE_OBSERVE;
+     result->src[0] = ids;
++
++    return result;
++}
++
++struct ggml_tensor * ggml_tosh_dmoe_route_bias(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * probs,
++        int                   il) {
++    GGML_ASSERT(probs->type == GGML_TYPE_F32 && ggml_is_contiguous(probs));
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, probs->ne[0], probs->ne[1]);
++
++    ggml_set_op_params_i32(result, 0, il);
++
++    result->op     = GGML_OP_TOSH_DMOE_ROUTE_BIAS;
++    result->src[0] = probs;
+ 
+     return result;
+ }
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -453,6 +453,7 @@
+         case GGML_OP_TOSH_DMOE_PUBLISH:
+         case GGML_OP_TOSH_DMOE_JOIN:
+         case GGML_OP_TOSH_DMOE_OBSERVE:
++        case GGML_OP_TOSH_DMOE_ROUTE_BIAS:
+             return false;
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2753,6 +2753,7 @@
+         case GGML_OP_TOSH_DMOE_PUBLISH:
+         case GGML_OP_TOSH_DMOE_JOIN:
+         case GGML_OP_TOSH_DMOE_OBSERVE:
++        case GGML_OP_TOSH_DMOE_ROUTE_BIAS:
+             return true;
+ #endif
+         case GGML_OP_SCALE:
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -99,6 +99,7 @@
+ int ggml_metal_op_tosh_dmoe_publish (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_tosh_dmoe_join    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_tosh_dmoe_observe (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_tosh_dmoe_route_bias (ggml_metal_op_t ctx, int idx);
+ #endif
+ int ggml_metal_op_add_id            (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_flash_attn_ext    (ggml_metal_op_t ctx, int idx);
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -548,6 +548,10 @@
+         case GGML_OP_TOSH_DMOE_OBSERVE:
+             {
+                 n_fuse = ggml_metal_op_tosh_dmoe_observe(ctx, idx);
++            } break;
++        case GGML_OP_TOSH_DMOE_ROUTE_BIAS:
++            {
++                n_fuse = ggml_metal_op_tosh_dmoe_route_bias(ctx, idx);
+             } break;
+ #endif
+         case GGML_OP_GET_ROWS:
+@@ -5349,6 +5353,40 @@
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids), 1);
+     ggml_metal_encoder_set_buffer  (enc, bid_ring, 2);
+     ggml_metal_encoder_dispatch_threadgroups(enc, args.n_tokens, 1, 1, 32, 1, 1);
++
++    return 1;
++}
++
++int ggml_metal_op_tosh_dmoe_route_bias(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++    const ggml_tensor * probs = op->src[0];
++
++    const int il       = ggml_get_op_params_i32(op, 0);
++    const int version  = ggml_get_op_params_i32(op, 1);
++    const int n_expert = (int) probs->ne[0];
++    const int n_tokens = (int) probs->ne[1];
++
++    struct {
++        int32_t  n_expert;
++        int32_t  n_tokens;
++        uint64_t nb1;
++        float    prior;
++    } args = { n_expert, n_tokens, probs->nb[1], tosh_dmoe_route_prior() };
++
++    // the table version this graph was submitted with, pinned by the pre-pass like every other DMoE read
++    ggml_metal_buffer_id bid_res = ggml_metal_device_dmoe_tables(ctx->dev);
++    GGML_ASSERT(bid_res.metal != nullptr && "residency tables must be wrapped");
++    bid_res.offs = ((size_t) version*TOSH_DMOE_MAX_LAYERS + il)*n_expert*sizeof(int32_t);
++
++    auto pipeline = ggml_metal_library_compile_pipeline(ctx->lib, "tosh_dmoe_route_bias", "tosh_dmoe_route_bias", nullptr);
++
++    ggml_metal_encoder_t enc = ctx->enc;
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(probs), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 2);
++    ggml_metal_encoder_set_buffer  (enc, bid_res, 3);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (n_expert*n_tokens + 255)/256, 1, 1, 256, 1, 1);
+ 
+     return 1;
+ }
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -4063,6 +4063,10 @@
+         struct ggml_tensor * node = gf->nodes[i];
+         if (node->op == GGML_OP_TOSH_DMOE_OBSERVE) {
+             tosh_dmoe_note_wide(true);
++            continue;
++        }
++        if (node->op == GGML_OP_TOSH_DMOE_ROUTE_BIAS) {
++            ggml_set_op_params_i32(node, 1, dmoe_version);
+             continue;
+         }
+         if (node->op != GGML_OP_TOSH_DMOE_PUBLISH) {
+--- a/ggml/src/ggml-metal/kernels/tosh_moe.metal
++++ b/ggml/src/ggml-metal/kernels/tosh_moe.metal
+@@ -184,6 +184,31 @@
+     }
+ }
+ 
++// gate probabilities + residency prior: a resident expert gains prior mass, so near-ties go to
++// the experts the GPU already holds. table is the version this graph was submitted with.
++struct tosh_dmoe_route_bias_args {
++    int32_t  n_expert;
++    int32_t  n_tokens;
++    uint64_t nb1;
++    float    prior;
++};
++
++kernel void tosh_dmoe_route_bias(
++        constant tosh_dmoe_route_bias_args & args [[buffer(0)]],
++        device const float * probs [[buffer(1)]],
++        device       float * out   [[buffer(2)]],
++        device const int   * table [[buffer(3)]],
++        uint tpig [[thread_position_in_grid]]) {
++    const int total = args.n_expert*args.n_tokens;
++    if ((int) tpig >= total) {
++        return;
++    }
++    const int e = tpig % args.n_expert;
++    const int t = tpig / args.n_expert;
++    const size_t off = (size_t) t*args.nb1/4 + e;
++    out[off] = probs[off] + (table[e] >= 0 ? args.prior : 0.0f);
++}
++
+ // y + x*sigmoid(g) [+ r] over float4, g one value per row: the gated shared expert and the sums
+ // that close a MoE block
+ struct tosh_gate_add_args {
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2599,7 +2599,15 @@
+     // select experts
+     ggml_tensor * selected_experts = selected_experts_in;
+     if (selected_experts == nullptr) {
+-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
++        ggml_tensor * probs_for_topk = selection_probs;
++        const float route_prior = llama_tosh_dmoe_route_prior();
++        if (route_prior > 0.0f && llama_tosh_dmoe_layer_of(gate_exps ? gate_exps : gate_up_exps, il) != nullptr) {
++            // TOSH_DMOE_ROUTE_PRIOR: resident experts gain prior mass so near-ties go to the
++            // experts the GPU already holds; the weights below still come from the unbiased probs
++            probs_for_topk = ggml_tosh_dmoe_route_bias(ctx0, selection_probs, il);
++            cb(probs_for_topk, "ffn_moe_route_bias", il);
++        }
++        selected_experts = ggml_argsort_top_k(ctx0, probs_for_topk, n_expert_used); // [n_expert_used, n_tokens]
+         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+     }
+     cb(selected_experts, "ffn_moe_topk", il);
