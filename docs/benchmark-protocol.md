@@ -155,3 +155,11 @@
   **`TOSH_AUTO_MIN_ARENA_MIB`**（`tosh-plan.cpp`：`min_arena = max(256, env, 模型推导默认)`）。
   压低该输入后 30B 的 DMoE 可行性（ctx 2048 使 KV 减半、arena 需求下降）待干净显存下重测；
   48GB 模型的裁定不受影响（其 DMoE 私有需求 4.98GiB > 整卡 3.82GiB，与 arena 下限无关）。
+  修正已验证：`TOSH_AUTO_MIN_ARENA_MIB=300` 的 dry-run 拒绝原因从"under 1046"变为"under 300"。
+- **环境退化记录（2026-12-21 深夜，Parallels 关闭后）**：GPU 工作集进入退化态——
+  总工作集 3.82GiB（12-19/20）→ 1.96 → 2.92GiB 波动，free 在两次 dry-run 之间**持续下降**
+  （2.13 → 1.61 → 1.55 → 1.43GiB，30 秒间隔），无大进程驻留（WindowServer 0.4GB 为最大）。
+  此状态下 30B 的 DMoE（私有 ~1.6GiB + arena 300MiB + reserve 512MiB ≈ 2.4GiB）不可行，
+  classic ncmoe 的可行性也随 free 下降而边缘化。**G5 运行时验证（trace 落盘、播种、命中率
+  A/B）顺延至重启恢复工作集后**——协议第 4 条（专用空闲机器）与可复现性要求在此环境下
+  无法满足。已交付的 0127 补丁、工具与文档不受影响（编译、93/93 序列、休眠冒烟均已完成）。
