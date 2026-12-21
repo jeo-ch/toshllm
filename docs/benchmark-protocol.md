@@ -38,6 +38,7 @@
 | `scripts/ngram-ab.py` | 投机解码参数的协议化 A/B（重启臂、交错轮次、日志计时、输出一致性门槛） |
 | `Tests/PerformanceTests.swift` | 回归性能（解析/渲染等 CPU 侧） |
 | 引擎 `TOSH_DMOE_STATS` / `TOSH_DMOE_STATS_EVERY` | DMoE 驻留/命中遥测（应用默认开启，见 Server.swift） |
+| `scripts/dmoe-trace-check.py` | G5 机制验证：cold/seeded/方差对照三轮 DMoE（trace 落盘、播种确认、早期驻留统计；`-lv 4`、日志+stderr 双流采集） |
 
 ## 历史测量
 
@@ -163,3 +164,43 @@
   classic ncmoe 的可行性也随 free 下降而边缘化。**G5 运行时验证（trace 落盘、播种、命中率
   A/B）顺延至重启恢复工作集后**——协议第 4 条（专用空闲机器）与可复现性要求在此环境下
   无法满足。已交付的 0127 补丁、工具与文档不受影响（编译、93/93 序列、休眠冒烟均已完成）。
+
+### 2026-12-21 G5 运行时验证——路由轨迹落盘与画像播种（Qwen3-30B-A3B DMoE，机制验证）
+
+- **五要素**：iMac20,1（i5-10500，64GB）+ RX 570 4GB（gfx803 wave64），macOS 15.8.4，
+  重启后约 1~2 小时（无 Parallels、无驻留进程，uptime 记录在案）；引擎 = 309dc3403 + 93 补丁
+  （含 0127），`build-static/bin/llama-server`（12-21 09:19 构建）；
+  参数 = ctx 2048、`TOSH_AUTO=dmoe`、`TOSH_AUTO_MIN_ARENA_MIB=300`（计划 VALID：
+  arena 324 MiB / private 1968 MiB）、`GGML_SCHED_PREFETCH_EXPERTS=1`、`GGML_CPU_NO_REPACK=1`、
+  `TOSH_DMOE_STATS=1`、`TOSH_DMOE_STATS_EVERY=64`、`-lv 4`、temp 0、max_tokens 128；
+  轮次 = 顺序三次服务器重启（cold → seeded → cold2 方差对照），工具 = `scripts/dmoe-trace-check.py`；
+  负载 = 4 条固定 prompt（rewrite_a/rewrite_b/prose/code）+ 32 token 预热。
+- **机制证据（引擎日志）**：
+  - cold：`I dmoe_init: routing trace on, ... at shutdown`；退出时 stderr
+    `routing trace of 367960 routings (dropped 0) written to ...`；
+    trace 文件 = 头行 `tosh-dmoe-trace 1 48 128 367960` + 48 层计数行。
+  - seeded：`I seed_from_profile: seeded residency scores from /tmp/dmoe-check-cold.trace
+    (367960 routings, 5731 experts with heat)`——6144 个 (层, 专家) 中 5731 个有热度。
+  - 三轮均有 `I dmoe_init: dynamic residency, 2 slots per layer, decay 0.980, ...`。
+- **早期窗口效果（graph 64 统计：resident/promotions/evictions）**：
+  cold 73/275/190，cold2 75/272/184，seeded **88/201/107**——seeded 三项全部落在
+  cold-vs-cold2 方差带之外（promotions -27%，evictions -43%，resident +13~15 槽）。
+  暖 opening window 是真的，且超出运行间噪声。
+- **全程命中率持平**：cold 12.85% / seeded 12.93% / cold2 12.93%——符合设计：种子只暖
+  opening window，之后让位给实测路由（26020 个 job 远超该窗口）。三轮每请求速度几乎相同
+  （11.5~13.7 t/s）。本轮仅为机制验证，不构成性能结论。
+- **两个诚实发现**：
+  - trace 跨轮**不**字节一致（cold vs cold2 亦不同）：GPU 常驻专家与 host 计算专家的数值
+    跨后端不位同，贪心解码下个别 token 翻转使后续路由发散；总数稳定（367960 =
+    208912 decode 路由 + 159048 prefill 选择，三轮一致）。trace 是负载+模型指纹，
+    不是字节级确定工件；`expert-profile.py` 的 merge 正为此设计。
+  - 命中率跨会话波动大（同日早间一轮同配置 cold 测得 5.34%、graph-64 evictions 3；
+    本轮 12.85%、evictions ~190）——跨会话比较不可靠，只有同轮相邻时段的对照有效。
+- **两个日志陷阱（给后续验证者）**：
+  - libllama 的 `LLAMA_LOG_INFO` 映射到 `LOG_LEVEL_TRACE`，默认阈值（`LOG_DEFAULT_LLAMA`
+    = INFO = 3）**静默丢弃**——必须 `-lv 4` 才能看到 seed/residency 确认行
+    （计划器的 `LOG_INF` 走另一宏、级别不同，不受影响）。
+  - 引擎的 stats/trace 行走 `fprintf(stderr)`，不进 `--log-file`（后者只收 `LLAMA_LOG_*`）
+    ——采集须同时收两路流。
+- **未测**：交错轮次的性能 A/B 轮（本轮为顺序三轮，只验证机制）；阶段二（应用接线、
+  出厂画像、首 turn/TTFT A/B）；其他模型；长时间运行下种子让位后的行为。

@@ -133,7 +133,7 @@
 - **修改范围**：router 补丁 + 设置行 + 质检脚本。
 - **验证**：Strata 式任务套件 + KL 对照 + tg A/B。
 
-### G5 专家热度画像 + 用户轨迹重排——**阶段一已交付（2026-12-21，补丁 0127）**
+### G5 专家热度画像 + 用户轨迹重排——**阶段一已交付并完成运行时验证（2026-12-21，补丁 0127）**
 
 - **Strata 做法**：随发布携带按模型排序的专家画像（`make_profile.py` 从 `--dump-routing trace.bin`
   生成；`--expert-profile fixed ranked`；用户轨迹 `--reorder` 优先）。其 AMD 实测配置干脆
@@ -148,14 +148,19 @@
   - **工具**（`scripts/expert-profile.py`）：`merge`（多轨迹合并成画像，形状校验）+ `rank`
     （每层热度排行）。合成数据 roundtrip 校验过合并总数精确（抓出过别名的双重计数 bug）。
   - **验证状态**：编译干净、93/93 补丁序列 dry-run 逐字节一致、env 齐备的 CPU-only 启动/关闭
-    冒烟全绿（DMoE 关时无 trace 文件 = 正确休眠）。**运行时验证（trace 落盘、播种生效、
-    命中率 A/B）需要 DMoE 可行的配置**——见下方硬件前提与 12-21 协议文档的 arena 下限修正。
+    冒烟全绿（DMoE 关时无 trace 文件 = 正确休眠）。**运行时验证已完成（2026-12-21，
+    30B DMoE，cold/seeded/cold2 三轮）**：cold 轮落盘 367960 条路由（dropped 0）；seeded 轮
+    日志确认播种（5731/6144 专家有热度），graph-64 resident 88 vs cold 方差带 73~75、
+    promotions/evictions 同步骤降——暖 opening window 真实；全程命中率持平（种子如设计
+    让位给实测）。工具 `scripts/dmoe-trace-check.py`，五要素与细节见 12-21 协议文档。
 - **阶段二待办**：应用接线（画像文件约定 + env 传递 + 设置项）；用本项目基准 prompt 集为
   热门 MoE 生成出厂画像；收益实测（首 turn 命中率/TTFT A/B）。
 - ** arena 下限修正（2026-12-21）**：计划器的"有效下限"输入是 **`TOSH_AUTO_MIN_ARENA_MIB`**
   （`max(256, env, 模型推导默认)`），不是 `TOSH_DMOE_MIN_ARENA_MIB`（那是计划的输出）。
   此前"手动下限压不动"的探测用错了变量。30B 的推导下限 1046 MiB 可由该输入压低——
   **关 Parallels 后 30B ctx-2048 + 低下限的 DMoE 可行性需重测**，那将是 G5 运行时验证的载体。
+  已重测（重启后）：ctx 2048 + `TOSH_AUTO_MIN_ARENA_MIB=300` 给出 VALID 候选
+  （arena 324 MiB / private 1968 MiB），G5 运行时验证已在该载体上完成（见上）。
 
 ### G6 输出头/提示缓冲 VRAM 轮用（4GB 卡的 prefill 天花板）
 
