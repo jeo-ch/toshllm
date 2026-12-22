@@ -3,6 +3,18 @@
 All notable changes to ToshLLM are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.89.1] - 2026-12-22
+
+### Added
+
+- **LLMs: the Dynamic MoE router can give resident experts a prior on near ties (`TOSH_DMOE_ROUTE_PRIOR`, opt-in).** Probability mass is added to a resident expert's gate probability before top-k, so the residency cache keeps its warm experts hot. Measured on Qwen3-30B-A3B with Dynamic MoE: the residency hit rate goes from 31% to 82%, host expert work drops to a quarter, and decode goes from 16.1 to 24.1 tokens per second (+49.7%, median of three interleaved pairs). The default stays off until the quality gate passes.
+- **Scripts: a quality gate harness (`scripts/quality-gate.py`).** It scores HumanEval, GSM8K and TruthfulQA-MC per configuration with an exact McNemar test and top-1 agreement, in the Strata bench-results format.
+- **LLMs: the residency policy can dump its routing trace and seed from a profile (`TOSH_DMOE_TRACE_OUT`).** A run's expert choices can be replayed and compared across configurations, which is how the trace, seed and hit-rate figures above were verified.
+
+### Improved
+
+- **LLMs: the Dynamic MoE admission threshold can step toward the measured balance from the run's own measurements (`TOSH_DMOE_CALIB`, opt-in).** A bounded loop detects churn and moves the threshold; an A/B across three clean pairs found it within noise of the static default (15.61 vs 15.59 tokens per second), so the knob stays off by default and the static default is confirmed near balance.
+
 ## [0.89.0] - 2026-12-07
 
 ### Added
